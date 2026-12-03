@@ -76,16 +76,21 @@ ALLOWED_METRICS = set(DEFAULT_METRICS) | {
 COUNT_METRICS = {"request", "filled_request", "imp", "click", "bidding_request", "bidding_response"}
 REVENUE_METRIC = "revenue"
 
-# Stream co dinh: ten -> breakdowns (thu tu = thu tu cot trong khoa chinh). `property` = ID app tren Meta.
+# Stream co dinh: ten -> breakdowns (thu tu = thu tu cot trong khoa chinh) -> breakdown them (khong nam trong khoa chinh).
+# `property` = ID vi tri app tren Meta. `app` = Facebook app ID (= dim_general.apps_info.fb_app_id): moi property gan
+# dung 1 app, nen `app` chi la cot thong tin; them `app` khong lam doi so dong / so lieu (da thu 29/06-03/12/2026).
+# Neu 1 khoa chinh co > 1 app thi sync dung (khong ghi de so lieu).
+APP_BREAKDOWN = "app"
 STREAM_BREAKDOWNS = [
-    ("meta_audience_network_by_platform", ["platform"]),
-    ("meta_audience_network_by_app", ["property", "platform"]),
-    ("meta_audience_network_by_app_country", ["property", "platform", "country"]),
+    ("meta_audience_network_by_platform", ["platform"], []),
+    ("meta_audience_network_by_app", ["property", "platform"], [APP_BREAKDOWN]),
+    ("meta_audience_network_by_app_country", ["property", "platform", "country"], [APP_BREAKDOWN]),
 ]
 
 # Stream theo gio: chi impression (so dem khong bi an), tach chi tiet nhat de chia duoc o moi muc.
 HOURLY_STREAM_NAME = "meta_audience_network_hourly_imp"
 HOURLY_BREAKDOWNS = ["property", "platform", "country"]
+HOURLY_EXTRA_BREAKDOWNS = [APP_BREAKDOWN]
 HOURLY_METRICS = ["fb_ad_network_imp"]
 HOURLY_LOOKBACK_HOURS = 47                # API: `since` cua aggregation theo gio phai trong 48 gio gan nhat
 
@@ -240,11 +245,13 @@ def _graph_get(path: str, access_token: str, params: Mapping[str, Any], limiter_
 
 class MetaAudienceNetworkStream(Stream, IncrementalMixin):
     def __init__(self, config: Mapping[str, Any], accounts: List[Dict], stream_name: str, breakdowns: List[str],
-                 metrics: List[str], **kwargs):
+                 metrics: List[str], extra_breakdowns: Optional[List[str]] = None, **kwargs):
         super().__init__(**kwargs)
         self.config = config
         self._name = stream_name
-        self.breakdowns = list(breakdowns)
+        self.breakdowns = list(breakdowns)                      # nam trong khoa chinh
+        self.extra_breakdowns = list(extra_breakdowns or [])    # cot thong tin, khong nam trong khoa chinh
+        self.query_breakdowns = self.breakdowns + self.extra_breakdowns
         self.metrics = list(metrics)
         self._cursor_value = None
         self.api_version = str(self.config.get("graph_api_version") or DEFAULT_API_VERSION).strip()
@@ -357,7 +364,7 @@ class MetaAudienceNetworkStream(Stream, IncrementalMixin):
                             continue
                         page_rows += 1
                         bd = {b.get("key"): b.get("value") for b in (item.get("breakdowns") or []) if isinstance(b, dict)}
-                        key = (item.get("time"),) + tuple(bd.get(b) for b in self.breakdowns)
+                        key = (item.get("time"),) + tuple(bd.get(b) for b in self.query_breakdowns)
                         cell = cells.setdefault(key, {"_time": item.get("time"), "_bd": bd, "_omitted": set(), "_values": {}})
                         column = _metric_column(str(item.get("metric")))
                         if column in cell["_values"] or column in cell["_omitted"]:
@@ -389,8 +396,8 @@ class MetaAudienceNetworkStream(Stream, IncrementalMixin):
             "ordering_type": "ascending",
             "limit": PAGE_LIMIT,
         }
-        if self.breakdowns:
-            base_params["breakdowns"] = json.dumps(self.breakdowns)
+        if self.query_breakdowns:
+            base_params["breakdowns"] = json.dumps(self.query_breakdowns)
         cells = self._fetch_cells(business_id, access_token, base_params)
 
         recs: List[Dict[str, Any]] = []
@@ -409,7 +416,7 @@ class MetaAudienceNetworkStream(Stream, IncrementalMixin):
                 "report_timezone": REPORT_TIMEZONE,
                 "period_start_utc": period_start.in_timezone("UTC").to_iso8601_string(),
             }
-            for b in self.breakdowns:
+            for b in self.query_breakdowns:
                 v = cell["_bd"].get(b)
                 rec[b] = None if v is None else str(v)
             for metric in self.metrics:
@@ -422,10 +429,18 @@ class MetaAudienceNetworkStream(Stream, IncrementalMixin):
                     rec[column] = 0 if column in COUNT_METRICS else None   # API khong tra dong cho metric nay
             rec["revenue_omitted"] = REVENUE_METRIC in cell["_omitted"]
             recs.append(rec)
-        pks = {tuple(r.get(c) for c in self.primary_key) for r in recs}
-        if len(pks) != len(recs):
-            raise MetaApiError(f"{len(recs) - len(pks)} dong trung khoa chinh {self.primary_key}")
+        self._check_unique_pk(recs)
         return recs
+
+    def _check_unique_pk(self, recs: List[Dict[str, Any]]) -> None:
+        pks = {tuple(r.get(c) for c in self.primary_key) for r in recs}
+        if len(pks) == len(recs):
+            return
+        hint = ""
+        if self.extra_breakdowns:
+            # vd 1 property gan 2 app: ghi vao dich se de len nhau -> dung, bao de them cot do vao khoa chinh
+            hint = f": 1 khoa co nhieu gia tri {self.extra_breakdowns} -> dung de khong ghi de so lieu"
+        raise MetaApiError(f"{len(recs) - len(pks)} dong trung khoa chinh {self.primary_key}{hint}")
 
     def read_records(self, sync_mode, cursor_field=None, stream_slice=None, stream_state=None) -> Iterable[Mapping[str, Any]]:
         s = stream_slice or {}
@@ -457,7 +472,7 @@ class MetaAudienceNetworkStream(Stream, IncrementalMixin):
             "period_start_utc": {"type": ["null", "string"]},
             "revenue_omitted": {"type": ["null", "boolean"]},
         }
-        for b in self.breakdowns:
+        for b in self.query_breakdowns:
             props[b] = {"type": ["null", "string"]}
         for metric in self.metrics:
             props[_metric_column(metric)] = {"type": ["null", "number"]}
@@ -517,7 +532,7 @@ class MetaAudienceNetworkHourlyStream(MetaAudienceNetworkStream):
             "ordering_column": "time",
             "ordering_type": "ascending",
             "limit": PAGE_LIMIT,
-            "breakdowns": json.dumps(self.breakdowns),
+            "breakdowns": json.dumps(self.query_breakdowns),
         }
         cells = self._fetch_cells(business_id, access_token, base_params)
 
@@ -538,7 +553,7 @@ class MetaAudienceNetworkHourlyStream(MetaAudienceNetworkStream):
                 "date_utc": hour_start.to_date_string(),
                 "hour_utc": hour_start.hour,
             }
-            for b in self.breakdowns:
+            for b in self.query_breakdowns:
                 v = cell["_bd"].get(b)
                 rec[b] = None if v is None else str(v)
             for metric in self.metrics:
@@ -550,9 +565,7 @@ class MetaAudienceNetworkHourlyStream(MetaAudienceNetworkStream):
                 else:
                     rec[column] = 0 if column in COUNT_METRICS else None
             recs.append(rec)
-        pks = {tuple(r.get(c) for c in self.primary_key) for r in recs}
-        if len(pks) != len(recs):
-            raise MetaApiError(f"{len(recs) - len(pks)} dong trung khoa chinh {self.primary_key}")
+        self._check_unique_pk(recs)
         return recs
 
     def get_json_schema(self) -> Mapping[str, Any]:
@@ -708,11 +721,12 @@ class SourceMetaAudienceNetwork(AbstractSource):
         metrics = _resolve_metrics(config)
         streams: List[Stream] = [
             MetaAudienceNetworkStream(config=config, accounts=accounts, stream_name=stream_name,
-                                      breakdowns=breakdowns, metrics=metrics)
-            for stream_name, breakdowns in STREAM_BREAKDOWNS
+                                      breakdowns=breakdowns, metrics=metrics, extra_breakdowns=extra)
+            for stream_name, breakdowns, extra in STREAM_BREAKDOWNS
         ]
         streams.append(MetaAudienceNetworkHourlyStream(config=config, accounts=accounts, stream_name=HOURLY_STREAM_NAME,
-                                                       breakdowns=HOURLY_BREAKDOWNS, metrics=HOURLY_METRICS))
+                                                       breakdowns=HOURLY_BREAKDOWNS, metrics=HOURLY_METRICS,
+                                                       extra_breakdowns=HOURLY_EXTRA_BREAKDOWNS))
         streams.append(MetaAudienceNetworkAppsStream(config=config, accounts=accounts, stream_name=APPS_STREAM_NAME,
                                                      breakdowns=APPS_BREAKDOWNS, metrics=APPS_METRICS))
         return streams
