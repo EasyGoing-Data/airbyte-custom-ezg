@@ -1,7 +1,7 @@
 #
 # Copyright (c) 2023 Airbyte, Inc., all rights reserved.
 #
-# source-meta-audience-network-custom v1.0.0
+# source-meta-audience-network-custom v1.1.0
 # Meta Audience Network Reporting API v2 -> BigQuery (doanh thu quang cao lay truc tiep tu Meta Audience Network).
 # Khung theo source-pubscale-custom v1.0.1 / source-applovin-max-custom v1.8.0
 # (multi-account, incremental + lookback, cursor theo tung account, khong +1, clamp <= today, guard slice None).
@@ -13,10 +13,18 @@
 #     (khong dua vao URL) va KHONG di theo `paging.next` (URL do chua access_token) -> phan trang bang cursor `after`.
 #   - Response dang dai: moi dong la 1 metric cua 1 o (time x breakdowns) -> connector gop lai thanh 1 record / o.
 #     Vi 1 o co the nam o nhieu trang, moi slice doc het vao bo nho roi moi phat record -> khong dung HttpStream.
-#   - NGAY THEO GIO PACIFIC (PDT / PST), API khong co tham so timezone; so theo gio chi giu 72 gio
-#     -> khong doi ve UTC duoc. Record co `report_timezone` + `period_start_utc` de biet ro cua so thoi gian.
+#   - NGAY THEO GIO PACIFIC (PDT / PST), API khong co tham so timezone. Record co `report_timezone` +
+#     `period_start_utc` de biet ro cua so thoi gian. So theo gio chi xin duoc trong 48 gio gan nhat va doanh thu
+#     theo gio bi an gan het (do 03/12/2026) -> khong lay duoc doanh thu dung theo ngay UTC. Thay vao do co stream
+#     `meta_audience_network_hourly_imp` (impression theo gio UTC, du 100%) de dbt chia doanh thu 1 ngay Pacific
+#     sang 2 ngay UTC theo ti le impression. Stream nay moi lan sync lay lai 47 gio gan nhat -> phai chay moi ngay.
 #   - O co qua it impression: doanh thu KHONG duoc tra (nam trong `omitted_results`) -> record co `revenue_omitted` = true.
-#     Stream `meta_audience_network_total` (khong breakdown) cho tong ngay day du de doi chieu.
+#     Do tren du lieu that 26/11/2026: nguong = 100 impression / o / ngay (Meta khong cong bo); so dem luon du.
+#   - v1.1.0: 3 stream CO DINH (khong con tuy chon `breakdowns`), tach cang it chieu thi cang it doanh thu bi an:
+#       meta_audience_network_by_platform     platform                      (thay 100% doanh thu -> so chuan)
+#       meta_audience_network_by_app          property x platform           (thay ~92%)
+#       meta_audience_network_by_app_country  property x platform x country (thay ~44%, impression du 100%)
+#     Phan doanh thu bi an = so by_platform - tong phan thay duoc; phan bo o buoc dbt, khong lam trong connector.
 #   - Toi da 8 ngay / request dong bo, limit toi da 2000 dong, du lieu giu 540 ngay, 250 query / phut.
 #   - Can long-lived USER access token (Facebook Login, quyen read_audience_network_insights);
 #     token system user / token tao trong Business Manager bi API tu choi.
@@ -65,8 +73,18 @@ ALLOWED_METRICS = set(DEFAULT_METRICS) | {
 COUNT_METRICS = {"request", "filled_request", "imp", "click", "bidding_request", "bidding_response"}
 REVENUE_METRIC = "revenue"
 
-DEFAULT_BREAKDOWNS = ["placement", "country", "platform"]
-ALLOWED_BREAKDOWNS = {"ad_space", "country", "delivery_method", "placement", "placement_name", "platform", "property"}
+# Stream co dinh: ten -> breakdowns (thu tu = thu tu cot trong khoa chinh). `property` = ID app tren Meta.
+STREAM_BREAKDOWNS = [
+    ("meta_audience_network_by_platform", ["platform"]),
+    ("meta_audience_network_by_app", ["property", "platform"]),
+    ("meta_audience_network_by_app_country", ["property", "platform", "country"]),
+]
+
+# Stream theo gio: chi impression (so dem khong bi an), tach chi tiet nhat de chia duoc o moi muc.
+HOURLY_STREAM_NAME = "meta_audience_network_hourly_imp"
+HOURLY_BREAKDOWNS = ["property", "platform", "country"]
+HOURLY_METRICS = ["fb_ad_network_imp"]
+HOURLY_LOOKBACK_HOURS = 47                # API: `since` cua aggregation theo gio phai trong 48 gio gan nhat
 
 
 class MetaApiError(Exception):
@@ -101,15 +119,14 @@ def _to_list(value: Any, default: List[str]) -> List[str]:
     return [str(v).strip() for v in value if str(v).strip()]
 
 
-def _resolve_metrics_breakdowns(config: Mapping[str, Any]) -> Tuple[List[str], List[str]]:
+def _resolve_metrics(config: Mapping[str, Any]) -> List[str]:
     metrics = [m for m in _to_list(config.get("metrics"), DEFAULT_METRICS) if m in ALLOWED_METRICS]
     if not metrics:
         metrics = list(DEFAULT_METRICS)
-    breakdowns = [b for b in _to_list(config.get("breakdowns"), DEFAULT_BREAKDOWNS) if b in ALLOWED_BREAKDOWNS]
-    if "placement" in breakdowns and "placement_name" in breakdowns:
-        logger.warning("`placement` va `placement_name` khong dung chung duoc -> bo `placement_name`.")
-        breakdowns.remove("placement_name")
-    return metrics, breakdowns
+    if config.get("breakdowns"):
+        # Config tao tu v1.0.0 con truong nay: v1.1.0 dung 3 stream co dinh, bo qua.
+        logger.warning("`breakdowns` trong config khong con dung tu v1.1.0 (3 stream co dinh) -> bo qua.")
+    return metrics
 
 
 def _metric_column(metric: str) -> str:
@@ -301,24 +318,9 @@ class MetaAudienceNetworkStream(Stream, IncrementalMixin):
         return slices
 
     # ---- read ----
-    def _read_slice(self, account_name: str, start_raw: str, end_raw: str) -> List[Dict[str, Any]]:
-        business_id, access_token = self._creds_by_account.get(account_name, (None, None))
-        start_date = pendulum.parse(start_raw).date()
-        end_date = pendulum.parse(end_raw).date()
-        today = pendulum.today(REPORT_TIMEZONE).date()
-        base_params: Dict[str, Any] = {
-            "metrics": json.dumps(self.metrics),
-            "since": start_date.to_date_string(),
-            "until": end_date.add(days=1).to_date_string(),   # `until` khong bao gom voi aggregation theo ngay
-            "aggregation_period": "day",
-            "ordering_column": "time",
-            "ordering_type": "ascending",
-            "limit": PAGE_LIMIT,
-        }
-        if self.breakdowns:
-            base_params["breakdowns"] = json.dumps(self.breakdowns)
-
-        # (time, gia tri breakdown) -> record; 1 o co the nam rai rac o nhieu trang
+    def _fetch_cells(self, business_id: str, access_token: str, base_params: Mapping[str, Any]) -> Dict[Tuple, Dict[str, Any]]:
+        """Doc het cac trang cua 1 query, gop dong dai thanh o: (time, gia tri breakdown) -> {_time, _bd, _values, _omitted}."""
+        # 1 o co the nam rai rac o nhieu trang
         cells: Dict[Tuple, Dict[str, Any]] = {}
         after: Optional[str] = None
         for _ in range(MAX_PAGES):
@@ -352,6 +354,25 @@ class MetaAudienceNetworkStream(Stream, IncrementalMixin):
                 break
         else:
             raise MetaApiError(f"qua {MAX_PAGES} trang, dung de tranh vong lap vo han")
+        return cells
+
+    def _read_slice(self, account_name: str, start_raw: str, end_raw: str) -> List[Dict[str, Any]]:
+        business_id, access_token = self._creds_by_account.get(account_name, (None, None))
+        start_date = pendulum.parse(start_raw).date()
+        end_date = pendulum.parse(end_raw).date()
+        today = pendulum.today(REPORT_TIMEZONE).date()
+        base_params: Dict[str, Any] = {
+            "metrics": json.dumps(self.metrics),
+            "since": start_date.to_date_string(),
+            "until": end_date.add(days=1).to_date_string(),   # `until` khong bao gom voi aggregation theo ngay
+            "aggregation_period": "day",
+            "ordering_column": "time",
+            "ordering_type": "ascending",
+            "limit": PAGE_LIMIT,
+        }
+        if self.breakdowns:
+            base_params["breakdowns"] = json.dumps(self.breakdowns)
+        cells = self._fetch_cells(business_id, access_token, base_params)
 
         recs: List[Dict[str, Any]] = []
         for key, cell in cells.items():
@@ -430,6 +451,101 @@ class MetaAudienceNetworkStream(Stream, IncrementalMixin):
         }
 
 
+class MetaAudienceNetworkHourlyStream(MetaAudienceNetworkStream):
+    """
+    Impression theo GIO (moc gio UTC), tach property x platform x country. Chi lay `imp`: doanh thu theo gio bi an
+    gan het, con so dem thi du. Dung o dbt de chia doanh thu 1 ngay Pacific sang 2 ngay UTC theo ti le impression.
+    API chi nhan `since` trong 48 gio gan nhat -> moi lan sync lay lai 47 gio gan nhat (khong dung start_date /
+    lookback / window_days). Connector nghi qua 1 ngay thi mat gio cua khoang nghi, khong lay lai duoc.
+    Cot `date` = ngay Pacific cua gio do (noi voi 3 stream theo ngay); `date_utc` + `hour_utc` = ngay, gio UTC.
+    """
+
+    @property
+    def primary_key(self) -> Optional[Union[str, List[str], List[List[str]]]]:
+        return ["account_name", "period_start_utc"] + list(self.breakdowns)
+
+    @staticmethod
+    def _since() -> Any:
+        # lam tron xuong dau gio -> xa nhat 47 gio 59 phut, van trong gioi han 48 gio
+        return pendulum.now("UTC").subtract(hours=HOURLY_LOOKBACK_HOURS).start_of("hour")
+
+    def stream_slices(self, stream_state=None, **kwargs) -> Iterable[Optional[Mapping[str, Any]]]:
+        since = self._since()
+        today = pendulum.today(REPORT_TIMEZONE).date()
+        slices = []
+        for account in self.accounts:
+            account_name = account.get("account_name")
+            if not account_name:
+                continue
+            slices.append({
+                "start_date": since.in_timezone(REPORT_TIMEZONE).to_date_string(),
+                "end_date": today.to_date_string(),
+                "account_name": account_name,
+                "since_utc": since.to_iso8601_string(),
+            })
+        if not slices:
+            self.logger.warning("Khong co account nao trong config.")
+        return slices
+
+    def _read_slice(self, account_name: str, start_raw: str, end_raw: str) -> List[Dict[str, Any]]:
+        business_id, access_token = self._creds_by_account.get(account_name, (None, None))
+        since = self._since()   # tinh lai luc goi: slice tao tu truoc co the da qua 48 gio
+        base_params: Dict[str, Any] = {
+            "metrics": json.dumps(self.metrics),
+            "since": int(since.timestamp()),
+            "until": int(pendulum.now("UTC").timestamp()),
+            "aggregation_period": "hour",
+            "ordering_column": "time",
+            "ordering_type": "ascending",
+            "limit": PAGE_LIMIT,
+            "breakdowns": json.dumps(self.breakdowns),
+        }
+        cells = self._fetch_cells(business_id, access_token, base_params)
+
+        recs: List[Dict[str, Any]] = []
+        for key, cell in cells.items():
+            try:
+                hour_start = pendulum.parse(str(cell["_time"])).in_timezone("UTC")
+            except Exception:
+                raise MetaApiError(f"khong parse duoc time '{cell['_time']}'")
+            if hour_start < since:
+                continue
+            rec: Dict[str, Any] = {
+                "account_name": account_name,
+                "business_id": str(business_id).strip(),
+                "date": hour_start.in_timezone(REPORT_TIMEZONE).to_date_string(),
+                "report_timezone": REPORT_TIMEZONE,
+                "period_start_utc": hour_start.to_iso8601_string(),
+                "date_utc": hour_start.to_date_string(),
+                "hour_utc": hour_start.hour,
+            }
+            for b in self.breakdowns:
+                v = cell["_bd"].get(b)
+                rec[b] = None if v is None else str(v)
+            for metric in self.metrics:
+                column = _metric_column(metric)
+                if column in cell["_values"]:
+                    rec[column] = _to_number(cell["_values"][column], as_int=column in COUNT_METRICS)
+                elif column in cell["_omitted"]:
+                    rec[column] = None
+                else:
+                    rec[column] = 0 if column in COUNT_METRICS else None
+            recs.append(rec)
+        pks = {tuple(r.get(c) for c in self.primary_key) for r in recs}
+        if len(pks) != len(recs):
+            raise MetaApiError(f"{len(recs) - len(pks)} dong trung khoa chinh {self.primary_key}")
+        return recs
+
+    def get_json_schema(self) -> Mapping[str, Any]:
+        schema = dict(super().get_json_schema())
+        props = dict(schema["properties"])
+        props.pop("revenue_omitted", None)   # stream nay khong lay doanh thu
+        props["date_utc"] = {"type": ["null", "string"], "format": "date"}
+        props["hour_utc"] = {"type": ["null", "integer"]}
+        schema["properties"] = props
+        return schema
+
+
 # Source
 class SourceMetaAudienceNetwork(AbstractSource):
     def check_connection(self, logger, config) -> Tuple[bool, any]:
@@ -460,11 +576,12 @@ class SourceMetaAudienceNetwork(AbstractSource):
 
     def streams(self, config: Mapping[str, Any]) -> List[Stream]:
         accounts = config.get("accounts", [])
-        metrics, breakdowns = _resolve_metrics_breakdowns(config)
-        return [
-            MetaAudienceNetworkStream(config=config, accounts=accounts, stream_name="meta_audience_network_report",
-                                      breakdowns=breakdowns, metrics=metrics),
-            # Tong theo ngay, khong breakdown: Meta khong an doanh thu vi it impression -> so day du de doi chieu
-            MetaAudienceNetworkStream(config=config, accounts=accounts, stream_name="meta_audience_network_total",
-                                      breakdowns=[], metrics=metrics),
+        metrics = _resolve_metrics(config)
+        streams: List[Stream] = [
+            MetaAudienceNetworkStream(config=config, accounts=accounts, stream_name=stream_name,
+                                      breakdowns=breakdowns, metrics=metrics)
+            for stream_name, breakdowns in STREAM_BREAKDOWNS
         ]
+        streams.append(MetaAudienceNetworkHourlyStream(config=config, accounts=accounts, stream_name=HOURLY_STREAM_NAME,
+                                                       breakdowns=HOURLY_BREAKDOWNS, metrics=HOURLY_METRICS))
+        return streams
