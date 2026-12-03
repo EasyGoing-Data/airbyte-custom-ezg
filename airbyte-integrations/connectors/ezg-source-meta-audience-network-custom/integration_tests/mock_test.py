@@ -6,7 +6,9 @@
 #       stream by_platform du doanh thu, read incremental + lookback, clamp 540 ngay, clamp cursor tuong lai,
 #       retry loi tam thoi, slice rong, account loi -> state khong vuot, trung o thi dung, khong lo token,
 #       config cu con `breakdowns` thi bo qua, stream theo gio (since <= 48 gio, moc gio UTC, chi imp),
-#       stream danh muc app (property -> app -> ten + package tu link store, moi app hoi 1 lan, app loi thi bo qua).
+#       stream danh muc app (property -> app -> ten + package tu link store, moi app hoi 1 lan, app loi thi bo qua),
+#       cot `app` (Facebook app ID) o by_app / by_app_country / hourly_imp: co gia tri, khong vao khoa chinh,
+#       1 khoa co 2 app thi dung.
 #
 import json
 import os
@@ -48,6 +50,13 @@ VALUES = {"fb_ad_network_request": "120", "fb_ad_network_filled_request": "100",
 
 state = {"sent_transient": False, "requests": [], "hour_requests": [], "node_requests": [], "mode": "", "page_size": 37,
          "token_in_url": False, "fail_biz2_from": None}
+
+
+def cells_now():
+    # mode two_apps: property 111 / android / US gan them app thu 2 -> cung khoa chinh co 2 app
+    if state["mode"] == "two_apps":
+        return CELLS + [{"property": "111", "app": "9003", "platform": "android", "country": "US"}]
+    return CELLS
 
 
 def pt_midnight_utc(d):
@@ -119,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
             while d < until and d <= TODAY:
                 t = pt_midnight_utc(d)
                 cells = []
-                for c in CELLS:   # gop theo dung cac chieu duoc xin, giu thu tu
+                for c in cells_now():   # gop theo dung cac chieu duoc xin, giu thu tu
                     grouped = {b: c[b] for b in breakdowns}
                     if grouped not in cells:
                         cells.append(grouped)
@@ -147,7 +156,7 @@ class Handler(BaseHTTPRequestHandler):
         while h <= now:
             t = h.strftime("%Y-%m-%dT%H:%M:%S+0000")
             cells = []
-            for c in CELLS:
+            for c in cells_now():
                 grouped = {b: c[b] for b in breakdowns}
                 if grouped not in cells:
                     cells.append(grouped)
@@ -268,6 +277,9 @@ def main():
     if len(streams) == 5:
         for name in ALL_STREAMS + (HOURLY, APPS):
             check(f"discover PK {name}", [p[0] for p in streams[name]["source_defined_primary_key"]] == pks[name])
+        has_app = {n: "app" in streams[n]["json_schema"].get("properties", {}) for n in streams}
+        check("discover: cot app co o by_app / by_app_country / hourly_imp / apps, khong co o by_platform",
+              has_app == {BY_PLATFORM: False, BY_APP: True, BY_APP_COUNTRY: True, HOURLY: True, APPS: True}, str(has_app))
         check("discover cursor date + incremental", all(s.get("default_cursor_field") == ["date"]
               and "incremental" in s.get("supported_sync_modes", []) for s in streams.values()))
 
@@ -297,7 +309,10 @@ def main():
                  for n, rs in ((BY_PLATFORM, plat), (BY_APP, app), (BY_APP_COUNTRY, rep)))
     check("read full: PK unique ca 3 stream (o nam o 2 trang van gop dung)", unique and any(r["after"] for r in state["requests"]))
     check("read full: moi stream gui dung breakdowns", {tuple(r["breakdowns"]) for r in state["requests"]} >= {
-        ("platform",), ("property", "platform"), ("property", "platform", "country")})
+        ("platform",), ("property", "platform", "app"), ("property", "platform", "country", "app")})
+    app_of = {"111": "9001", "222": "9002"}
+    check("read full: by_app + by_app_country co cot app dung voi property, by_platform khong co cot app",
+          all(r.get("app") == app_of[r["property"]] for r in app + rep) and all("app" not in r for r in plat))
     check("read full: by_platform chi co cot platform, by_app co property", all("property" not in r and "country" not in r for r in plat)
           and all(r.get("property") in ("111", "222") and "country" not in r for r in app))
     check("read full: du 5 metric / record, ten cot bo tien to", all(
@@ -325,8 +340,9 @@ def main():
           and len(hrs) == 3 * sum(len(v) for v in hours_by_acc.values()), f"{len(hrs)} {[len(v) for v in hours_by_acc.values()]}")
     check("gio: PK unique", len({tuple(r.get(k) for k in pks[HOURLY]) for r in hrs}) == len(hrs))
     check("gio: since <= 48 gio, gui dung breakdowns + chi metric imp", bool(state["hour_requests"]) and all(
-        r["age_hours"] <= 48 and r["breakdowns"] == ["property", "platform", "country"] and r["metrics"] == ["fb_ad_network_imp"]
+        r["age_hours"] <= 48 and r["breakdowns"] == ["property", "platform", "country", "app"] and r["metrics"] == ["fb_ad_network_imp"]
         for r in state["hour_requests"]), str(state["hour_requests"][:1]))
+    check("gio: co cot app dung voi property", all(r.get("app") == app_of[r["property"]] for r in hrs))
     check("gio: imp = 7, khong co cot revenue / revenue_omitted", all(
         r["imp"] == 7 and "revenue" not in r and "revenue_omitted" not in r for r in hrs))
     check("gio: moc tron gio UTC, date_utc + hour_utc khop period_start_utc", all(
@@ -373,6 +389,17 @@ def main():
     check("app loi: 3 stream theo ngay van du 105 / 70 / 70", len(records(msgs, BY_APP_COUNTRY)) == 105
           and len(records(msgs, BY_PLATFORM)) == 70 and len(records(msgs, BY_APP)) == 70)
     check("app loi: khong lo token", not leaked(proc))
+    state["mode"] = ""
+
+    # 1 khoa chinh co 2 app -> dung (khong ghi de so lieu), bao ro ly do
+    state["mode"] = "two_apps"
+    proc, msgs = run(["read", "--config", cfg, "--catalog", catalog], env)
+    check("1 khoa co 2 app: sync bao loi, neu ro ly do, by_app khong phat record", errored(proc, msgs)
+          and "nhieu gia tri ['app']" in proc.stdout + proc.stderr and not records(msgs, BY_APP),
+          f"rc={proc.returncode} by_app={len(records(msgs, BY_APP))}")
+    check("1 khoa co 2 app: by_platform (khong tach app) van du 70 record", len(records(msgs, BY_PLATFORM)) == 70,
+          str(len(records(msgs, BY_PLATFORM))))
+    check("1 khoa co 2 app: khong lo token", not leaked(proc))
     state["mode"] = ""
 
     # config cu (tao tu v1.0.0) con truong `breakdowns` -> bo qua, van ra dung 3 stream
