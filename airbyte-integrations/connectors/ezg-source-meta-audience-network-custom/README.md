@@ -8,7 +8,8 @@ Streams (incremental, cursor `date`, multi-account):
 - `meta_audience_network_by_app` — ngay x property (app) x platform. Thay khoang 92% doanh thu.
 - `meta_audience_network_by_app_country` — ngay x property x platform x country. Thay khoang 44% doanh thu; impression / request du 100%.
 - `meta_audience_network_hourly_imp` — GIO (UTC) x property x platform x country, chi cot `imp`. Dung de chia doanh thu 1 ngay Pacific sang 2 ngay UTC o dbt. Moi lan sync lay lai 47 gio gan nhat -> **connection phai chay it nhat moi ngay 1 lan**, nghi qua 1 ngay la mat gio cua khoang nghi (API khong cho lay lai).
-4 stream CO DINH tu v1.1.0 (khong con tuy chon `breakdowns`); stream nao khong can thi bo tick khi tao connection.
+- `meta_audience_network_apps` (v1.2.0) — danh muc app: property x app Facebook x platform, kem `app_name`, `package_name` (lay tu link Google Play), `itunes_id`, link store. Dung o dbt de noi `property` sang `dim_general.apps_info` theo `package_name` + `platform`.
+5 stream CO DINH (khong con tuy chon `breakdowns`); stream nao khong can thi bo tick khi tao connection.
 
 Docs API: https://developers.facebook.com/docs/audience-network/optimization/report-api/guide-v2
 
@@ -36,8 +37,10 @@ Docs API: https://developers.facebook.com/docs/audience-network/optimization/rep
 - `revenue_omitted` = true khi Meta an doanh thu cua o do (`revenue` = null). Tach cang nhieu chieu thi cang nhieu o bi an -> **tong `revenue` cua 2 stream chi tiet THAP hon thuc te; so day du lay tu `meta_audience_network_by_platform`.**
 - Nguong do tren du lieu that (26/11/2026, Meta khong cong bo): o co >= 100 impression / ngay thi co doanh thu, duoi 100 thi bi an; so dem (imp, request, click) khong bao gio bi an.
 - Phan doanh thu bi an = so `by_platform` - tong phan thay duoc; phan bo (vi du theo ty le impression) lam o dbt, KHONG lam trong connector.
-- `property` = ID app tren Meta (so), khong kem ten -> can bang doi chieu sang ma game o dbt.
-- PK: `by_platform` = `account_name, date, platform`; `by_app` = `account_name, date, property, platform`; `by_app_country` = `account_name, date, property, platform, country`; `hourly_imp` = `account_name, period_start_utc, property, platform, country`.
+- `property` = ID property Audience Network (so), khong kem ten. Doi sang ma game: noi `property` + `platform` voi stream `meta_audience_network_apps` de lay `package_name`, roi noi `dim_general.apps_info` theo `package_name` + `platform` (apps_info ghi cung 1 `package_name` cho ca Android va iOS, viet hoa `ANDROID` / `IOS`).
+- Stream `apps`: query theo ngay voi breakdowns `property, app, platform` (metric request + imp; cung `start_date`, lookback, `window_days` nhu 3 stream theo ngay), gop moi cap 1 dong / cua so; `date` = ngay Pacific gan nhat cap do co request / impression trong cua so vua doc (dong moi nhat ghi de dong cu). `app` = ID app Facebook (= `fb_app_id` trong apps_info). Ten + link store lay bang `GET /<app id>?fields=name,object_store_urls`, moi app 1 lan / lan sync.
+- Stream `apps`: app khong hoi duoc ten (bi xoa, token khong co quyen) -> KHONG phat dong cho app do (dong cu o dich giu nguyen), ghi warning, sync van chay. App khong co link Google Play tren Meta -> `package_name` = null -> khong noi duoc apps_info, can bo sung link store cho app do tren Meta. Dong `platform` = `unknown` khong noi duoc apps_info.
+- PK: `by_platform` = `account_name, date, platform`; `by_app` = `account_name, date, property, platform`; `by_app_country` = `account_name, date, property, platform, country`; `hourly_imp` = `account_name, period_start_utc, property, platform, country`; `apps` = `account_name, property, app, platform`.
 - Slice = account x cua so `window_days` ngay (mac dinh 7 = toi da).
 - Start som hon 539 ngay -> tu clamp va ghi warning.
 - Incremental: start = cursor - `number_days_backward` (mac dinh **14**); `get_last_X_days` bo qua start_date; cursor khong +1, clamp <= today (Pacific). Moi stream co state rieng.
@@ -60,13 +63,20 @@ python main.py read     --config secrets/config.json --catalog integration_tests
 
 ## Build (tren VM: /home/data/airbyte-custom-ezg, nhanh chinh, thu muc `airbyte-integrations/connectors/ezg-source-meta-audience-network-custom`)
 ```bash
-docker build -t dataezg/source-meta-audience-network-custom:v1.1.0 .
-docker run --rm dataezg/source-meta-audience-network-custom:v1.1.0 spec | head -c 300
-docker push dataezg/source-meta-audience-network-custom:v1.1.0
+docker build -t dataezg/source-meta-audience-network-custom:v1.2.0 .
+docker run --rm dataezg/source-meta-audience-network-custom:v1.2.0 spec | head -c 300
+docker push dataezg/source-meta-audience-network-custom:v1.2.0
 ```
-Airbyte: Settings -> Sources -> + New connector -> image `dataezg/source-meta-audience-network-custom`, tag `v1.1.0`.
-Connection: 4 stream, Incremental | Append + Deduped -> `airbyte_data_export.meta_audience_network_by_platform`, `..._by_app`, `..._by_app_country`, `..._hourly_imp`. Lich chay: it nhat moi ngay 1 lan (stream theo gio chi lay duoc 48 gio gan nhat).
+Airbyte: Settings -> Sources -> connector `Meta Audience Network Custom` -> doi tag thanh `v1.2.0` (lan dau: + New connector, image `dataezg/source-meta-audience-network-custom`).
+Connection: 5 stream, Incremental | Append + Deduped -> `airbyte_data_export.meta_audience_network_by_platform`, `..._by_app`, `..._by_app_country`, `..._hourly_imp`, `..._apps`. Nang tu v1.1.0: vao connection -> Schema -> Refresh source schema -> tick them stream `meta_audience_network_apps`; 4 stream cu khong doi. Lich chay: it nhat moi ngay 1 lan (stream theo gio chi lay duoc 48 gio gan nhat).
 Luu y van hanh: long-lived user token het han sau khoang 60 ngay neu khong co request. Tai lieu Meta ghi token duoc gia han moi ngay khi co goi Reporting API, nhung co phan anh nguoc -> theo doi; khi sync bao code 190 thi tao token moi va cap nhat source.
+
+## v1.2.0 — Changelog
+- THEM stream `meta_audience_network_apps` (danh muc property -> app Facebook -> ten app, `package_name`, `itunes_id`, link store) de dbt noi sang `dim_general.apps_info` theo `package_name` + `platform`. 4 stream cu khong doi (ten, khoa, cot).
+- Tach ham goi Graph API dung chung (`_graph_get`) cho `adnetworkanalytics` va node app.
+- Test voi server gia: 61/61 dat.
+- DA xac nhan voi token that (03/12/2026, 09/11 -> 02/12 Pacific): 17 cap property x app x platform (14 property, 14 app), khong null khoa; noi duoc apps_info theo `package_name` + `platform` 15/17. 2 cap khong noi duoc: app `Ant Realm: Idle Colony` khong co link Google Play tren Meta (`package_name` null), va dong `platform` = `unknown` cua app shadow.dungeon (2 impression).
+- Do them: node property khong hoi ten truc tiep duoc (`GET /<property id>?fields=name` loi code 100) -> phai di qua breakdown `app`.
 
 ## v1.1.0 — Changelog
 - DOI STREAM (khong tuong thich nguoc; chua co source nao tren Airbyte dung v1.0.0): bo `meta_audience_network_report` + `meta_audience_network_total`, thay bang 3 stream co dinh `by_platform`, `by_app`, `by_app_country`; bo tuy chon `breakdowns` (config cu con truong nay thi bo qua, ghi warning). Ly do: mart doanh thu can ngay x game x quoc gia x platform, va Meta an doanh thu o o nho nen phai keo nhieu muc de biet phan bi an.

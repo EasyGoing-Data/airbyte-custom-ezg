@@ -1,7 +1,7 @@
 #
 # Copyright (c) 2023 Airbyte, Inc., all rights reserved.
 #
-# source-meta-audience-network-custom v1.1.0
+# source-meta-audience-network-custom v1.2.0
 # Meta Audience Network Reporting API v2 -> BigQuery (doanh thu quang cao lay truc tiep tu Meta Audience Network).
 # Khung theo source-pubscale-custom v1.0.1 / source-applovin-max-custom v1.8.0
 # (multi-account, incremental + lookback, cursor theo tung account, khong +1, clamp <= today, guard slice None).
@@ -25,6 +25,8 @@
 #       meta_audience_network_by_app          property x platform           (thay ~92%)
 #       meta_audience_network_by_app_country  property x platform x country (thay ~44%, impression du 100%)
 #     Phan doanh thu bi an = so by_platform - tong phan thay duoc; phan bo o buoc dbt, khong lam trong connector.
+#   - v1.2.0: them stream `meta_audience_network_apps` = danh muc property -> app Facebook -> ten app + ten goi
+#     (package) lay tu link store, de dbt noi `property` sang `dim_general.apps_info` theo `package_name` + platform.
 #   - Toi da 8 ngay / request dong bo, limit toi da 2000 dong, du lieu giu 540 ngay, 250 query / phut.
 #   - Can long-lived USER access token (Facebook Login, quyen read_audience_network_insights);
 #     token system user / token tao trong Business Manager bi API tu choi.
@@ -32,6 +34,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
@@ -85,6 +88,12 @@ HOURLY_STREAM_NAME = "meta_audience_network_hourly_imp"
 HOURLY_BREAKDOWNS = ["property", "platform", "country"]
 HOURLY_METRICS = ["fb_ad_network_imp"]
 HOURLY_LOOKBACK_HOURS = 47                # API: `since` cua aggregation theo gio phai trong 48 gio gan nhat
+
+# Stream danh muc app: property -> app Facebook (breakdown `app`) -> ten + link store (GET /<app id>).
+APPS_STREAM_NAME = "meta_audience_network_apps"
+APPS_BREAKDOWNS = ["property", "app", "platform"]
+APPS_METRICS = ["fb_ad_network_request", "fb_ad_network_imp"]   # co request hoac impression la co dong
+APP_NODE_FIELDS = "name,object_store_urls"
 
 
 class MetaApiError(Exception):
@@ -181,15 +190,25 @@ def _describe_graph_error(status: int, body: Any) -> Tuple[str, Optional[int]]:
 
 
 def call_graph_api(business_id: str, access_token: str, api_version: str, params: Mapping[str, Any]) -> Dict[str, Any]:
+    """GET /<version>/<business id>/adnetworkanalytics."""
+    return _graph_get(f"{api_version}/{str(business_id).strip()}/adnetworkanalytics", access_token, params, str(business_id))
+
+
+def get_graph_node(node_id: str, access_token: str, api_version: str, params: Mapping[str, Any], limiter_key: str) -> Dict[str, Any]:
+    """GET /<version>/<node id> (vi du app Facebook: ten + link store)."""
+    return _graph_get(f"{api_version}/{str(node_id).strip()}", access_token, params, limiter_key)
+
+
+def _graph_get(path: str, access_token: str, params: Mapping[str, Any], limiter_key: str) -> Dict[str, Any]:
     """
-    GET /<version>/<business id>/adnetworkanalytics. Token gui bang header (khong nam trong URL).
+    GET Graph API. Token gui bang header (khong nam trong URL).
     Retry: loi mang, HTTP 429 / 5xx, error code tam thoi cua Graph. Loi khac -> MetaApiError, khong retry.
     """
-    url = f"{URL_BASE.rstrip('/')}/{api_version}/{str(business_id).strip()}/adnetworkanalytics"
+    url = f"{URL_BASE.rstrip('/')}/{path}"
     headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
     last_error = "unknown"
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        _RateLimiter.wait(str(business_id))
+        _RateLimiter.wait(limiter_key)
         retriable = False
         try:
             resp = requests.get(url, headers=headers, params=params, timeout=REQUEST_TIMEOUT_SEC)
@@ -546,6 +565,116 @@ class MetaAudienceNetworkHourlyStream(MetaAudienceNetworkStream):
         return schema
 
 
+class MetaAudienceNetworkAppsStream(MetaAudienceNetworkStream):
+    """
+    Danh muc app: moi dong = 1 property x app Facebook x platform, kem ten app va ten goi (package) lay tu link store.
+    Dung o dbt de noi `property` cua cac stream khac sang `dim_general.apps_info` theo `package_name` + platform
+    (apps_info ghi cung 1 package_name cho ca Android va iOS).
+    Cach lay: query theo ngay voi breakdowns property x app x platform (cung cua so, lookback nhu 3 stream theo ngay),
+    gop lai moi cap 1 dong; `date` = ngay Pacific gan nhat cap do co request / impression trong cua so vua doc.
+    Ten + link store: GET /<app id>?fields=name,object_store_urls, moi app hoi 1 lan / lan sync.
+    App khong hoi duoc ten (bi xoa, token khong co quyen) -> KHONG phat dong (giu dong cu o dich), ghi warning.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._app_info_cache: Dict[Tuple[str, str], Optional[Dict[str, Any]]] = {}
+
+    @property
+    def primary_key(self) -> Optional[Union[str, List[str], List[List[str]]]]:
+        return ["account_name"] + list(self.breakdowns)
+
+    def _app_info(self, account_name: str, app_id: str) -> Optional[Dict[str, Any]]:
+        key = (account_name, app_id)
+        if key in self._app_info_cache:
+            return self._app_info_cache[key]
+        business_id, access_token = self._creds_by_account.get(account_name, (None, None))
+        info: Optional[Dict[str, Any]] = None
+        try:
+            body = get_graph_node(app_id, access_token, self.api_version, {"fields": APP_NODE_FIELDS}, str(business_id))
+            urls = body.get("object_store_urls") if isinstance(body.get("object_store_urls"), dict) else {}
+            google_play, itunes = urls.get("google_play"), urls.get("itunes")
+            package = re.search(r"[?&]id=([^&#]+)", str(google_play or ""))
+            itunes_id = re.search(r"/id([0-9]+)", str(itunes or ""))
+            info = {
+                "app_name": body.get("name"),
+                "package_name": package.group(1) if package else None,
+                "itunes_id": itunes_id.group(1) if itunes_id else None,
+                "google_play_url": google_play,
+                "itunes_url": itunes,
+            }
+        except MetaApiError as exc:
+            self.logger.warning(f"[{self.name}] Account '{account_name}': khong lay duoc thong tin app ...{app_id[-4:]} "
+                                f"-> bo qua app nay ({str(exc)[:160]})")
+        self._app_info_cache[key] = info
+        return info
+
+    def _read_slice(self, account_name: str, start_raw: str, end_raw: str) -> List[Dict[str, Any]]:
+        business_id, access_token = self._creds_by_account.get(account_name, (None, None))
+        start_date = pendulum.parse(start_raw).date()
+        end_date = pendulum.parse(end_raw).date()
+        today = pendulum.today(REPORT_TIMEZONE).date()
+        cells = self._fetch_cells(business_id, access_token, {
+            "metrics": json.dumps(self.metrics),
+            "since": start_date.to_date_string(),
+            "until": end_date.add(days=1).to_date_string(),
+            "aggregation_period": "day",
+            "ordering_column": "time",
+            "ordering_type": "ascending",
+            "limit": PAGE_LIMIT,
+            "breakdowns": json.dumps(self.breakdowns),
+        })
+
+        last_seen: Dict[Tuple, Any] = {}   # (property, app, platform) -> ngay Pacific gan nhat
+        for cell in cells.values():
+            try:
+                row_date = pendulum.parse(str(cell["_time"])).in_timezone(REPORT_TIMEZONE).date()
+            except Exception:
+                raise MetaApiError(f"khong parse duoc time '{cell['_time']}'")
+            if row_date < start_date or row_date > end_date or row_date > today:
+                continue
+            key = tuple(None if cell["_bd"].get(b) is None else str(cell["_bd"].get(b)) for b in self.breakdowns)
+            if key not in last_seen or row_date > last_seen[key]:
+                last_seen[key] = row_date
+
+        recs: List[Dict[str, Any]] = []
+        for key, row_date in last_seen.items():
+            pair = dict(zip(self.breakdowns, key))
+            if not pair.get("property") or not pair.get("app"):
+                self.logger.warning(f"[{self.name}] Account '{account_name}': o thieu property / app -> bo qua.")
+                continue
+            info = self._app_info(account_name, pair["app"])
+            if info is None:
+                continue
+            rec: Dict[str, Any] = {
+                "account_name": account_name,
+                "business_id": str(business_id).strip(),
+                "date": row_date.to_date_string(),
+                "report_timezone": REPORT_TIMEZONE,
+            }
+            rec.update(pair)
+            rec.update(info)
+            recs.append(rec)
+        return recs
+
+    def get_json_schema(self) -> Mapping[str, Any]:
+        props: Dict[str, Any] = {
+            "account_name": {"type": ["null", "string"]},
+            "business_id": {"type": ["null", "string"]},
+            "date": {"type": ["null", "string"], "format": "date"},
+            "report_timezone": {"type": ["null", "string"]},
+        }
+        for column in list(self.breakdowns) + ["app_name", "package_name", "itunes_id", "google_play_url", "itunes_url"]:
+            props[column] = {"type": ["null", "string"]}
+        return {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "required": [],
+            "additionalProperties": True,
+            "properties": props,
+        }
+
+
 # Source
 class SourceMetaAudienceNetwork(AbstractSource):
     def check_connection(self, logger, config) -> Tuple[bool, any]:
@@ -584,4 +713,6 @@ class SourceMetaAudienceNetwork(AbstractSource):
         ]
         streams.append(MetaAudienceNetworkHourlyStream(config=config, accounts=accounts, stream_name=HOURLY_STREAM_NAME,
                                                        breakdowns=HOURLY_BREAKDOWNS, metrics=HOURLY_METRICS))
+        streams.append(MetaAudienceNetworkAppsStream(config=config, accounts=accounts, stream_name=APPS_STREAM_NAME,
+                                                     breakdowns=APPS_BREAKDOWNS, metrics=APPS_METRICS))
         return streams

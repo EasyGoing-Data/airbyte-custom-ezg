@@ -1,11 +1,12 @@
 #
 # Test source-meta-audience-network-custom voi server gia (khong can token that, khong goi Meta).
 # Chay tu thu muc connector:  python integration_tests/mock_test.py
-# Kiem: spec, discover (3 stream theo ngay + 1 stream impression theo gio), check (token dung / system user / het han), token chi nam trong header,
+# Kiem: spec, discover (3 stream theo ngay + 1 stream impression theo gio + 1 stream danh muc app), check (token dung / system user / het han), token chi nam trong header,
 #       gop dong dai -> 1 record / o ke ca khi o nam o 2 trang, ngay theo gio Pacific, revenue bi an -> revenue_omitted,
 #       stream by_platform du doanh thu, read incremental + lookback, clamp 540 ngay, clamp cursor tuong lai,
 #       retry loi tam thoi, slice rong, account loi -> state khong vuot, trung o thi dung, khong lo token,
-#       config cu con `breakdowns` thi bo qua, stream theo gio (since <= 48 gio, moc gio UTC, chi imp).
+#       config cu con `breakdowns` thi bo qua, stream theo gio (since <= 48 gio, moc gio UTC, chi imp),
+#       stream danh muc app (property -> app -> ten + package tu link store, moi app hoi 1 lan, app loi thi bo qua).
 #
 import json
 import os
@@ -23,6 +24,7 @@ BY_PLATFORM = "meta_audience_network_by_platform"
 BY_APP = "meta_audience_network_by_app"
 BY_APP_COUNTRY = "meta_audience_network_by_app_country"
 HOURLY = "meta_audience_network_hourly_imp"
+APPS = "meta_audience_network_apps"
 ALL_STREAMS = (BY_PLATFORM, BY_APP, BY_APP_COUNTRY)   # 3 stream theo ngay
 PT = ZoneInfo("America/Los_Angeles")
 TOKENS = {"fake_token_1": "100000000000001", "fake_token_2": "100000000000002"}
@@ -30,15 +32,22 @@ TODAY = datetime.now(PT).date()
 START = TODAY - timedelta(days=20)
 # 3 o chi tiet nhat; request it chieu hon thi server gop lai: platform -> 2 o, property x platform -> 2 o
 CELLS = [
-    {"property": "111", "platform": "android", "country": "US"},
-    {"property": "111", "platform": "android", "country": "VN"},
-    {"property": "222", "platform": "ios", "country": "US"},
+    {"property": "111", "app": "9001", "platform": "android", "country": "US"},
+    {"property": "111", "app": "9001", "platform": "android", "country": "VN"},
+    {"property": "222", "app": "9002", "platform": "ios", "country": "US"},
 ]
+# node app Facebook: 9001 co ca 2 link store, 9002 chi co link App Store
+APP_NODES = {
+    "9001": {"name": "Game One", "object_store_urls": {
+        "google_play": "http://play.google.com/store/apps/details?id=com.test.game.one",
+        "itunes": "http://itunes.apple.com/app/id1234567890"}, "id": "9001"},
+    "9002": {"name": "Game Two", "object_store_urls": {"itunes": "http://itunes.apple.com/app/id2222222222"}, "id": "9002"},
+}
 VALUES = {"fb_ad_network_request": "120", "fb_ad_network_filled_request": "100", "fb_ad_network_imp": "90",
           "fb_ad_network_click": "4", "fb_ad_network_revenue": "1.23456789"}
 
-state = {"sent_transient": False, "requests": [], "hour_requests": [], "mode": "", "page_size": 37, "token_in_url": False,
-         "fail_biz2_from": None}
+state = {"sent_transient": False, "requests": [], "hour_requests": [], "node_requests": [], "mode": "", "page_size": 37,
+         "token_in_url": False, "fail_biz2_from": None}
 
 
 def pt_midnight_utc(d):
@@ -64,14 +73,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         parts = url.path.strip("/").split("/")
-        if len(parts) != 3 or parts[0] != "v27.0" or parts[2] != "adnetworkanalytics":
-            return self._error(404, 803, "unknown path")
-        biz = parts[1]
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         if "access_token" in q:
             state["token_in_url"] = True
         auth = self.headers.get("Authorization", "")
         token = auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
+        if len(parts) == 2 and parts[0] == "v27.0":   # node app Facebook
+            state["node_requests"].append({"node": parts[1], "fields": q.get("fields"), "token_ok": token in TOKENS})
+            if token not in TOKENS:
+                return self._error(400, 190, "Invalid OAuth access token.")
+            if state["mode"] == "app_fail" and parts[1] == "9002":
+                return self._error(400, 100, "Unsupported get request. Object does not exist or missing permissions.", 33)
+            if parts[1] not in APP_NODES:
+                return self._error(404, 803, "unknown node")
+            return self._json(200, APP_NODES[parts[1]])
+        if len(parts) != 3 or parts[0] != "v27.0" or parts[2] != "adnetworkanalytics":
+            return self._error(404, 803, "unknown path")
+        biz = parts[1]
         if token == "system_user_token":
             return self._error(400, 100, "The way to access reporting API v2.0 has changed. You now need to implement Facebook Login for your app to access this API.")
         if token == "expired_token":
@@ -229,6 +247,7 @@ def main():
         BY_APP: ["account_name", "date", "property", "platform"],
         BY_APP_COUNTRY: ["account_name", "date", "property", "platform", "country"],
         HOURLY: ["account_name", "period_start_utc", "property", "platform", "country"],
+        APPS: ["account_name", "property", "app", "platform"],
     }
 
     # spec
@@ -245,9 +264,9 @@ def main():
     # discover
     proc, msgs = run(["discover", "--config", os.path.join(ROOT, "secrets", "test_config.json")], env)
     streams = {s["name"]: s for s in next((m["catalog"]["streams"] for m in msgs if m.get("type") == "CATALOG"), [])}
-    check("discover 4 stream dung ten", set(streams) == set(ALL_STREAMS) | {HOURLY}, proc.stderr[-300:])
-    if len(streams) == 4:
-        for name in ALL_STREAMS + (HOURLY,):
+    check("discover 5 stream dung ten", set(streams) == set(ALL_STREAMS) | {HOURLY, APPS}, proc.stderr[-300:])
+    if len(streams) == 5:
+        for name in ALL_STREAMS + (HOURLY, APPS):
             check(f"discover PK {name}", [p[0] for p in streams[name]["source_defined_primary_key"]] == pks[name])
         check("discover cursor date + incremental", all(s.get("default_cursor_field") == ["date"]
               and "incremental" in s.get("supported_sync_modes", []) for s in streams.values()))
@@ -268,6 +287,7 @@ def main():
     # read full
     state["requests"].clear()
     state["hour_requests"].clear()
+    state["node_requests"].clear()
     proc, msgs = run(["read", "--config", cfg, "--catalog", catalog], env)
     plat, app, rep = records(msgs, BY_PLATFORM), records(msgs, BY_APP), records(msgs, BY_APP_COUNTRY)
     # 35 account-ngay (21 ngay x 2 account, tru 7 ngay dau cua account 2); by_platform 2 o, by_app 2 o, by_app_country 3 o
@@ -318,6 +338,43 @@ def main():
     check("gio: cot date = ngay Pacific cua gio do", all(r["date"] == pt_date(r) for r in hrs))
     check("gio: state = hom nay (Pacific)", st.get(HOURLY) == TODAY.isoformat(), str(st))
 
+    # stream danh muc app (cung lan read full o tren)
+    apps = records(msgs, APPS)
+    latest = {}
+    for r in apps:
+        k = tuple(r.get(c) for c in pks[APPS])
+        if k not in latest or r["date"] > latest[k]["date"]:
+            latest[k] = r
+    # account 1: 3 cua so x 2 cap; account 2: cua so dau rong -> 2 cua so x 2 cap
+    check("app: 10 record phat ra, 4 khoa (2 account x 2 cap property-app-platform)", len(apps) == 10 and set(latest) == {
+        (a, p, ap, pl) for a in ("meta_1", "meta_2") for p, ap, pl in (("111", "9001", "android"), ("222", "9002", "ios"))},
+        f"{len(apps)} {sorted(latest)}")
+    check("app: ten app + package tu link Google Play + itunes id", all(
+        r["app_name"] == "Game One" and r["package_name"] == "com.test.game.one" and r["itunes_id"] == "1234567890"
+        for r in apps if r["app"] == "9001"))
+    check("app: app khong co link Google Play -> package null, van co itunes id", all(
+        r["app_name"] == "Game Two" and r["package_name"] is None and r["itunes_id"] == "2222222222" and r["google_play_url"] is None
+        for r in apps if r["app"] == "9002"))
+    check("app: dong moi nhat cua moi khoa co date = hom nay (Pacific)", all(r["date"] == TODAY.isoformat() for r in latest.values()))
+    check("app: khong co cot doanh thu / so dem", all(not ({"revenue", "imp", "request", "revenue_omitted"} & set(r)) for r in apps))
+    check("app: moi app hoi ten 1 lan / account, dung fields, token trong header", len(state["node_requests"]) == 4 and all(
+        r["fields"] == "name,object_store_urls" and r["token_ok"] for r in state["node_requests"]), str(state["node_requests"]))
+    check("app: query gui breakdowns property x app x platform", ("property", "app", "platform") in {
+        tuple(r["breakdowns"]) for r in state["requests"]})
+    check("app: state = hom nay (Pacific)", st.get(APPS) == TODAY.isoformat(), str(st))
+
+    # app khong hoi duoc ten -> bo qua app do, sync van chay, stream khac khong anh huong
+    state["mode"] = "app_fail"
+    proc, msgs = run(["read", "--config", cfg, "--catalog", catalog], env)
+    apps = records(msgs, APPS)
+    check("app loi: sync khong loi, chi con app 9001, co warning", not errored(proc, msgs) and bool(apps)
+          and {r["app"] for r in apps} == {"9001"} and "khong lay duoc thong tin app" in proc.stdout + proc.stderr,
+          f"rc={proc.returncode} apps={sorted({r['app'] for r in apps})}")
+    check("app loi: 3 stream theo ngay van du 105 / 70 / 70", len(records(msgs, BY_APP_COUNTRY)) == 105
+          and len(records(msgs, BY_PLATFORM)) == 70 and len(records(msgs, BY_APP)) == 70)
+    check("app loi: khong lo token", not leaked(proc))
+    state["mode"] = ""
+
     # config cu (tao tu v1.0.0) con truong `breakdowns` -> bo qua, van ra dung 3 stream
     legacy = dict(config, breakdowns=["placement", "country", "platform"])
     proc, msgs = run(["read", "--config", write("legacy.json", legacy), "--catalog", catalog], env)
@@ -327,7 +384,8 @@ def main():
 
     # incremental
     cur = (TODAY - timedelta(days=3)).isoformat()
-    st_in = [{"type": "STREAM", "stream": {"stream_descriptor": {"name": n}, "stream_state": {"date": cur}}} for n in ALL_STREAMS]
+    st_in = [{"type": "STREAM", "stream": {"stream_descriptor": {"name": n}, "stream_state": {"date": cur}}}
+             for n in ALL_STREAMS + (APPS,)]
     state["requests"].clear()
     proc, msgs = run(["read", "--config", cfg, "--catalog", catalog, "--state", write("state.json", st_in)], env)
     first = min(r["since"] for r in state["requests"]) if state["requests"] else None
@@ -337,7 +395,9 @@ def main():
           and len(records(msgs, BY_PLATFORM)) == 72 and len(records(msgs, BY_APP)) == 72,
           f"{len(records(msgs, BY_APP_COUNTRY))} {len(records(msgs, BY_PLATFORM))} {len(records(msgs, BY_APP))}")
     st = last_states(msgs)
-    check("read incremental: state = hom nay", all(st.get(n) == TODAY.isoformat() for n in ALL_STREAMS))
+    check("read incremental: state = hom nay", all(st.get(n) == TODAY.isoformat() for n in ALL_STREAMS + (APPS,)))
+    check("read incremental: stream app cung lui 14 ngay, 3 cua so x 2 cap x 2 account = 12 record", len(records(msgs, APPS)) == 12,
+          str(len(records(msgs, APPS))))
 
     # account 2 loi tu cua so 3 -> state stream dung o t-7 (stream dau tien trong catalog bi loi truoc)
     state["fail_biz2_from"] = TODAY - timedelta(days=6)
