@@ -7,7 +7,8 @@ Streams (incremental, cursor `date`, multi-account):
 - `meta_audience_network_by_platform` — ngay x platform. Thay 100% doanh thu -> so chuan de doi chieu.
 - `meta_audience_network_by_app` — ngay x property (app) x platform. Thay khoang 92% doanh thu.
 - `meta_audience_network_by_app_country` — ngay x property x platform x country. Thay khoang 44% doanh thu; impression / request du 100%.
-3 stream CO DINH tu v1.1.0 (khong con tuy chon `breakdowns`); stream nao khong can thi bo tick khi tao connection.
+- `meta_audience_network_hourly_imp` — GIO (UTC) x property x platform x country, chi cot `imp`. Dung de chia doanh thu 1 ngay Pacific sang 2 ngay UTC o dbt. Moi lan sync lay lai 47 gio gan nhat -> **connection phai chay it nhat moi ngay 1 lan**, nghi qua 1 ngay la mat gio cua khoang nghi (API khong cho lay lai).
+4 stream CO DINH tu v1.1.0 (khong con tuy chon `breakdowns`); stream nao khong can thi bo tick khi tao connection.
 
 Docs API: https://developers.facebook.com/docs/audience-network/optimization/report-api/guide-v2
 
@@ -21,19 +22,22 @@ Docs API: https://developers.facebook.com/docs/audience-network/optimization/rep
 - Token: **long-lived USER access token** lay qua Facebook Login, quyen `read_audience_network_insights`, app Meta da qua App Review. **Token system user va token tao trong Monetization Manager / Business Manager bi API tu choi.**
 - Tham so: `metrics` (bat buoc), `breakdowns`, `since`, `until` (khong bao gom voi aggregation theo ngay), `aggregation_period`, `limit` (toi da 2000), `after`.
 - Response: `data[].results[]` = `{time, metric, breakdowns[{key, value}], value}`; `data[].omitted_results[]` = cac o KHONG duoc tra gia tri vi qua it impression; `paging.cursors.after`.
-- **Ngay theo gio Pacific (PDT / PST)**, API khong co tham so timezone. So theo gio chi giu 72 gio -> khong quy ve UTC duoc.
+- **Ngay theo gio Pacific (PDT / PST)**, API khong co tham so timezone.
+- So theo gio (`aggregation_period=hour`): `since` phai trong **48 gio** gan nhat (do 03/12/2026; nhan ngay, unix timestamp hoac ISO 8601). Impression theo gio du 100% o moi muc tach; doanh thu theo gio bi an gan het (khong tach: thay 34-58%, tach platform: gan nhu khong thay) -> KHONG lay duoc doanh thu dung theo ngay UTC, chi chia uoc tinh theo impression.
 - Gioi han: toi da 8 ngay / request dong bo; du lieu giu 540 ngay; 250 query / phut. So ngay co the dieu chinh nhe sau khi chot.
 
 ## Connector
 - Config `accounts[]`: `account_name`, `business_id`, `access_token` (secret).
 - Token gui bang header `Authorization: Bearer` (khong nam trong URL); KHONG di theo `paging.next` (URL do chua access_token) ma phan trang bang cursor `after`.
-- Mui gio: **Pacific, khong doi duoc** (ngoai le so voi cac connector khac deu UTC). Moi record co `report_timezone` = `America/Los_Angeles` va `period_start_utc` (moc bat dau ngay theo UTC) de doi chieu.
+- Mui gio: 3 stream theo ngay la **ngay Pacific, khong doi duoc** (ngoai le so voi cac connector khac deu UTC). Moi record co `report_timezone` = `America/Los_Angeles` va `period_start_utc` (moc bat dau ngay theo UTC) de doi chieu.
+- Quy ve ngay UTC lam o dbt bang `meta_audience_network_hourly_imp`: 1 ngay Pacific nam tren 2 ngay UTC; chia doanh thu cua ngay Pacific theo ti le impression cua tung gio (cot `date` = ngay Pacific cua gio do, `date_utc` + `hour_utc` = ngay, gio UTC, `period_start_utc` = moc dau gio). Day la uoc tinh (coi gia moi impression nhu nhau giua cac gio); tong khong doi. Ngay khong co du lieu gio (truoc khi connector chay, hoac luc connector nghi) thi dung ti le co dinh 16/24 - 8/24 (PST) hoac 17/24 - 7/24 (PDT).
+- Stream theo gio khong dung `start_date`, `number_days_backward`, `get_last_X_days`, `window_days`, `metrics`: luon lay `imp` cua 47 gio gan nhat, 1 slice / account; gio da lay se duoc ghi de boi lan sync sau (Append + Deduped) cho den khi ra khoi cua so 48 gio.
 - Ten cot metric bo tien to `fb_ad_network_`: `request, filled_request, imp, click, revenue` (+ `cpm, ctr, fill_rate, show_rate, bidding_*` neu chon).
 - `revenue_omitted` = true khi Meta an doanh thu cua o do (`revenue` = null). Tach cang nhieu chieu thi cang nhieu o bi an -> **tong `revenue` cua 2 stream chi tiet THAP hon thuc te; so day du lay tu `meta_audience_network_by_platform`.**
 - Nguong do tren du lieu that (26/11/2026, Meta khong cong bo): o co >= 100 impression / ngay thi co doanh thu, duoi 100 thi bi an; so dem (imp, request, click) khong bao gio bi an.
 - Phan doanh thu bi an = so `by_platform` - tong phan thay duoc; phan bo (vi du theo ty le impression) lam o dbt, KHONG lam trong connector.
 - `property` = ID app tren Meta (so), khong kem ten -> can bang doi chieu sang ma game o dbt.
-- PK: `by_platform` = `account_name, date, platform`; `by_app` = `account_name, date, property, platform`; `by_app_country` = `account_name, date, property, platform, country`.
+- PK: `by_platform` = `account_name, date, platform`; `by_app` = `account_name, date, property, platform`; `by_app_country` = `account_name, date, property, platform, country`; `hourly_imp` = `account_name, period_start_utc, property, platform, country`.
 - Slice = account x cua so `window_days` ngay (mac dinh 7 = toi da).
 - Start som hon 539 ngay -> tu clamp va ghi warning.
 - Incremental: start = cursor - `number_days_backward` (mac dinh **14**); `get_last_X_days` bo qua start_date; cursor khong +1, clamp <= today (Pacific). Moi stream co state rieng.
@@ -61,12 +65,13 @@ docker run --rm dataezg/source-meta-audience-network-custom:v1.1.0 spec | head -
 docker push dataezg/source-meta-audience-network-custom:v1.1.0
 ```
 Airbyte: Settings -> Sources -> + New connector -> image `dataezg/source-meta-audience-network-custom`, tag `v1.1.0`.
-Connection: 3 stream, Incremental | Append + Deduped -> `airbyte_data_export.meta_audience_network_by_platform`, `..._by_app`, `..._by_app_country`.
+Connection: 4 stream, Incremental | Append + Deduped -> `airbyte_data_export.meta_audience_network_by_platform`, `..._by_app`, `..._by_app_country`, `..._hourly_imp`. Lich chay: it nhat moi ngay 1 lan (stream theo gio chi lay duoc 48 gio gan nhat).
 Luu y van hanh: long-lived user token het han sau khoang 60 ngay neu khong co request. Tai lieu Meta ghi token duoc gia han moi ngay khi co goi Reporting API, nhung co phan anh nguoc -> theo doi; khi sync bao code 190 thi tao token moi va cap nhat source.
 
 ## v1.1.0 — Changelog
 - DOI STREAM (khong tuong thich nguoc; chua co source nao tren Airbyte dung v1.0.0): bo `meta_audience_network_report` + `meta_audience_network_total`, thay bang 3 stream co dinh `by_platform`, `by_app`, `by_app_country`; bo tuy chon `breakdowns` (config cu con truong nay thi bo qua, ghi warning). Ly do: mart doanh thu can ngay x game x quoc gia x platform, va Meta an doanh thu o o nho nen phai keo nhieu muc de biet phan bi an.
-- Test voi server gia: 40/40 dat.
+- THEM stream `meta_audience_network_hourly_imp` (03/12/2026): impression theo gio UTC x property x platform x country, de dbt quy doanh thu ngay Pacific ve ngay UTC. Do voi token that 03/12/2026: 1.124 dong / 46 moc gio, khong trung khoa, khong null khoa, 0 dong imp bi an; ngay Pacific 01/12 cong gio = 2.230 impression = dung so theo ngay, trong do 70,0% thuoc ngay UTC 01/12 va 30,0% thuoc ngay UTC 02/12; `platform` theo gio co them gia tri `unknown` (2 impression).
+- Test voi server gia: 48/48 dat.
 - DA xac nhan voi token that (26/11/2026, 09/11 -> 25/11 Pacific, 1 account): `check` dat (long-lived user token dung loai); 3 stream khong trung khoa, khong null khoa; `by_platform` 34 dong, 0 dong bi an, 1.622,51 USD; `by_app` 189 dong (12 app), thay 92,1%; `by_app_country` 4.723 dong, thay 44,1%; impression 60.818 khop giua 3 stream. `platform` chi co `android`, `ios`.
 - Thu them (khong thanh stream): country 68%, country x platform 65%, placement x country x platform 28% doanh thu thay duoc.
 - Chua doi soat chinh xac voi AppLovin MAX (`FACEBOOK_NETWORK`): ngay Meta lech 8 gio so voi ngay UTC cua MAX; so tho tuan 09-15/11: MAX 734,42, Meta 756,69 (+3,0%). Chua build image.

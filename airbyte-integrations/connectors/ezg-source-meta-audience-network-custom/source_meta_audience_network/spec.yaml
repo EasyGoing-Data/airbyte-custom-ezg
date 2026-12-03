@@ -63,7 +63,7 @@ connectionSpecification:
       maximum: 7
     metrics:
       title: Metrics
-      description: "Metrics for all three streams (by platform, by app x platform, by app x platform x country). Column names drop the fb_ad_network_ prefix. Meta withholds revenue for cells under about 100 impressions per day; only the by-platform stream has full revenue."
+      description: "Metrics for the three daily streams (by platform, by app x platform, by app x platform x country). Column names drop the fb_ad_network_ prefix. Meta withholds revenue for cells under about 100 impressions per day; only the by-platform stream has full revenue. The hourly stream always pulls impressions only, for the last 47 hours."
       order: 5
       type: array
       items:

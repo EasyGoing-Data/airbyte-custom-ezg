@@ -38,6 +38,19 @@
       "cursor_field": ["date"],
       "destination_sync_mode": "append_dedup",
       "primary_key": [["account_name"], ["date"], ["property"], ["platform"], ["country"]]
+    },
+    {
+      "stream": {
+        "name": "meta_audience_network_hourly_imp",
+        "json_schema": {},
+        "supported_sync_modes": ["full_refresh", "incremental"],
+        "source_defined_cursor": true,
+        "default_cursor_field": ["date"]
+      },
+      "sync_mode": "incremental",
+      "cursor_field": ["date"],
+      "destination_sync_mode": "append_dedup",
+      "primary_key": [["account_name"], ["period_start_utc"], ["property"], ["platform"], ["country"]]
     }
   ]
 }

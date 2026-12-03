@@ -1,11 +1,11 @@
 #
 # Test source-meta-audience-network-custom voi server gia (khong can token that, khong goi Meta).
 # Chay tu thu muc connector:  python integration_tests/mock_test.py
-# Kiem: spec, discover (3 stream co dinh), check (token dung / system user / het han), token chi nam trong header,
+# Kiem: spec, discover (3 stream theo ngay + 1 stream impression theo gio), check (token dung / system user / het han), token chi nam trong header,
 #       gop dong dai -> 1 record / o ke ca khi o nam o 2 trang, ngay theo gio Pacific, revenue bi an -> revenue_omitted,
 #       stream by_platform du doanh thu, read incremental + lookback, clamp 540 ngay, clamp cursor tuong lai,
 #       retry loi tam thoi, slice rong, account loi -> state khong vuot, trung o thi dung, khong lo token,
-#       config cu con `breakdowns` thi bo qua.
+#       config cu con `breakdowns` thi bo qua, stream theo gio (since <= 48 gio, moc gio UTC, chi imp).
 #
 import json
 import os
@@ -22,7 +22,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BY_PLATFORM = "meta_audience_network_by_platform"
 BY_APP = "meta_audience_network_by_app"
 BY_APP_COUNTRY = "meta_audience_network_by_app_country"
-ALL_STREAMS = (BY_PLATFORM, BY_APP, BY_APP_COUNTRY)
+HOURLY = "meta_audience_network_hourly_imp"
+ALL_STREAMS = (BY_PLATFORM, BY_APP, BY_APP_COUNTRY)   # 3 stream theo ngay
 PT = ZoneInfo("America/Los_Angeles")
 TOKENS = {"fake_token_1": "100000000000001", "fake_token_2": "100000000000002"}
 TODAY = datetime.now(PT).date()
@@ -36,7 +37,8 @@ CELLS = [
 VALUES = {"fb_ad_network_request": "120", "fb_ad_network_filled_request": "100", "fb_ad_network_imp": "90",
           "fb_ad_network_click": "4", "fb_ad_network_revenue": "1.23456789"}
 
-state = {"sent_transient": False, "requests": [], "mode": "", "page_size": 37, "token_in_url": False, "fail_biz2_from": None}
+state = {"sent_transient": False, "requests": [], "hour_requests": [], "mode": "", "page_size": 37, "token_in_url": False,
+         "fail_biz2_from": None}
 
 
 def pt_midnight_utc(d):
@@ -78,6 +80,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(400, 190, "Invalid OAuth access token.")
         metrics = json.loads(q["metrics"])
         breakdowns = json.loads(q["breakdowns"]) if "breakdowns" in q else []
+        if q.get("aggregation_period") == "hour":
+            return self._hourly(biz, q, metrics, breakdowns)
         since, until = date.fromisoformat(q["since"]), date.fromisoformat(q["until"])
         state["requests"].append({"biz": biz, "since": since, "until": until, "breakdowns": breakdowns, "after": q.get("after")})
         if (until - since).days > 8:
@@ -110,6 +114,33 @@ class Handler(BaseHTTPRequestHandler):
                         else:
                             items.append(("results", {"time": t, "metric": m, "breakdowns": bd, "value": VALUES[m]}))
                 d += timedelta(days=1)
+        return self._page(biz, q, items)
+
+    def _hourly(self, biz, q, metrics, breakdowns):
+        # since / until la unix timestamp; since phai trong 48 gio gan nhat
+        now = datetime.now(timezone.utc)
+        since = datetime.fromtimestamp(int(q["since"]), timezone.utc)
+        state["hour_requests"].append({"biz": biz, "age_hours": (now - since).total_seconds() / 3600, "breakdowns": breakdowns,
+                                       "metrics": metrics, "after": q.get("after")})
+        if now - since > timedelta(hours=48):
+            return self._error(400, 100, "The since parameter needs to be at most 48 hours ago")
+        items = []
+        h = since.replace(minute=0, second=0, microsecond=0)
+        while h <= now:
+            t = h.strftime("%Y-%m-%dT%H:%M:%S+0000")
+            cells = []
+            for c in CELLS:
+                grouped = {b: c[b] for b in breakdowns}
+                if grouped not in cells:
+                    cells.append(grouped)
+            for cell in cells:
+                bd = [{"key": b, "value": cell[b]} for b in breakdowns]
+                for m in metrics:
+                    items.append(("results", {"time": t, "metric": m, "breakdowns": bd, "value": "7"}))
+            h += timedelta(hours=1)
+        return self._page(biz, q, items)
+
+    def _page(self, biz, q, items):
         if state["mode"] == "dup" and items:
             items.append(items[0])
         offset = int(q.get("after") or 0)
@@ -197,6 +228,7 @@ def main():
         BY_PLATFORM: ["account_name", "date", "platform"],
         BY_APP: ["account_name", "date", "property", "platform"],
         BY_APP_COUNTRY: ["account_name", "date", "property", "platform", "country"],
+        HOURLY: ["account_name", "period_start_utc", "property", "platform", "country"],
     }
 
     # spec
@@ -213,9 +245,9 @@ def main():
     # discover
     proc, msgs = run(["discover", "--config", os.path.join(ROOT, "secrets", "test_config.json")], env)
     streams = {s["name"]: s for s in next((m["catalog"]["streams"] for m in msgs if m.get("type") == "CATALOG"), [])}
-    check("discover 3 stream dung ten", set(streams) == set(ALL_STREAMS), proc.stderr[-300:])
-    if len(streams) == 3:
-        for name in ALL_STREAMS:
+    check("discover 4 stream dung ten", set(streams) == set(ALL_STREAMS) | {HOURLY}, proc.stderr[-300:])
+    if len(streams) == 4:
+        for name in ALL_STREAMS + (HOURLY,):
             check(f"discover PK {name}", [p[0] for p in streams[name]["source_defined_primary_key"]] == pks[name])
         check("discover cursor date + incremental", all(s.get("default_cursor_field") == ["date"]
               and "incremental" in s.get("supported_sync_modes", []) for s in streams.values()))
@@ -235,6 +267,7 @@ def main():
 
     # read full
     state["requests"].clear()
+    state["hour_requests"].clear()
     proc, msgs = run(["read", "--config", cfg, "--catalog", catalog], env)
     plat, app, rep = records(msgs, BY_PLATFORM), records(msgs, BY_APP), records(msgs, BY_APP_COUNTRY)
     # 35 account-ngay (21 ngay x 2 account, tru 7 ngay dau cua account 2); by_platform 2 o, by_app 2 o, by_app_country 3 o
@@ -264,6 +297,26 @@ def main():
     st = last_states(msgs)
     check("read full: state 3 stream = hom nay (Pacific)", all(st.get(n) == TODAY.isoformat() for n in ALL_STREAMS), str(st))
     check("read full: khong lo token", not leaked(proc))
+
+    # stream theo gio (cung lan read full o tren)
+    hrs = records(msgs, HOURLY)
+    hours_by_acc = {a: {r["period_start_utc"] for r in hrs if r["account_name"] == a} for a in ("meta_1", "meta_2")}
+    check("gio: moi account 47-49 moc gio, moi moc 3 o", all(47 <= len(v) <= 49 for v in hours_by_acc.values())
+          and len(hrs) == 3 * sum(len(v) for v in hours_by_acc.values()), f"{len(hrs)} {[len(v) for v in hours_by_acc.values()]}")
+    check("gio: PK unique", len({tuple(r.get(k) for k in pks[HOURLY]) for r in hrs}) == len(hrs))
+    check("gio: since <= 48 gio, gui dung breakdowns + chi metric imp", bool(state["hour_requests"]) and all(
+        r["age_hours"] <= 48 and r["breakdowns"] == ["property", "platform", "country"] and r["metrics"] == ["fb_ad_network_imp"]
+        for r in state["hour_requests"]), str(state["hour_requests"][:1]))
+    check("gio: imp = 7, khong co cot revenue / revenue_omitted", all(
+        r["imp"] == 7 and "revenue" not in r and "revenue_omitted" not in r for r in hrs))
+    check("gio: moc tron gio UTC, date_utc + hour_utc khop period_start_utc", all(
+        r["period_start_utc"][14:19] == "00:00" and r["date_utc"] == r["period_start_utc"][:10]
+        and r["hour_utc"] == int(r["period_start_utc"][11:13]) for r in hrs))
+
+    def pt_date(r):
+        return datetime.fromisoformat(r["period_start_utc"].replace("Z", "+00:00")).astimezone(PT).date().isoformat()
+    check("gio: cot date = ngay Pacific cua gio do", all(r["date"] == pt_date(r) for r in hrs))
+    check("gio: state = hom nay (Pacific)", st.get(HOURLY) == TODAY.isoformat(), str(st))
 
     # config cu (tao tu v1.0.0) con truong `breakdowns` -> bo qua, van ra dung 3 stream
     legacy = dict(config, breakdowns=["placement", "country", "platform"])
