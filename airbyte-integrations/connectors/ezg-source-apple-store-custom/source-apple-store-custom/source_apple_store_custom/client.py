@@ -25,7 +25,10 @@ THROTTLE_AT       = 0.10         # slow down when < 10% quota remains
 CRITICAL_AT       = 50           # hard sleep when < 50 requests remain
 MAX_RETRIES       = 5
 BACKOFF_BASE      = 2            # exponential backoff base (seconds)
-NO_RETRY_STATUSES = (401, 403)   # auth / permission: thu lai khong giai quyet duoc gi
+NO_RETRY_STATUSES = (401, 403)   # auth / permission: sau so lan thu duoi day thi raise AppStoreAuthError
+AUTH_RETRY_WAITS  = (10, 30)     # 401: thu lai them 2 lan (cho 10s, 30s), moi lan JWT moi.
+                                 # Apple doi khi treo ~60s roi tra 401 NOT_AUTHORIZED gia
+                                 # (key van dung) -> thu lai thuong qua. 403 van khong retry.
 ERROR_SUMMARY_MAX = 500          # gioi han do dai phan loi Apple ghi vao log
 
 
@@ -33,7 +36,7 @@ class AppStoreAuthError(Exception):
     """
     Apple tu choi khoa API hoac quyen cua tai khoan (HTTP 401 / 403).
 
-    Raise ngay, KHONG retry. Co y khong ke thua requests.RequestException de
+    403: raise ngay. 401: raise sau khi da thu lai het AUTH_RETRY_WAITS. Co y khong ke thua requests.RequestException de
     vong retry trong _get/_post khong nuot mat. Noi goi bat rieng theo tung
     vendor, de 1 tai khoan hong khong chan cac tai khoan con lai.
     """
@@ -141,7 +144,7 @@ class AppStoreClient:
     def _raise_or_log_error(resp: requests.Response, url: str) -> None:
         """
         Goi khi response khong phai ma thanh cong / ma da xu ly rieng.
-        - 401 / 403: ghi ma loi cua Apple roi raise AppStoreAuthError (khong retry).
+        - 401 (da het luot thu lai) / 403: ghi ma loi cua Apple roi raise AppStoreAuthError.
         - 4xx / 5xx khac: ghi ma loi cua Apple; noi goi tu raise_for_status() va retry nhu cu.
         """
         if resp.status_code < 400:
@@ -149,9 +152,22 @@ class AppStoreClient:
         summary = _apple_error_summary(resp)
         path    = _url_path(url)
         if resp.status_code in NO_RETRY_STATUSES:
-            logger.error(f"Apple API {resp.status_code} for {path}: {summary} (no retry)")
+            logger.error(f"Apple API {resp.status_code} for {path}: {summary} (giving up on this vendor)")
             raise AppStoreAuthError(resp.status_code, path, summary)
         logger.warning(f"Apple API {resp.status_code} for {path}: {summary}")
+
+    @staticmethod
+    def _should_retry_auth(resp: requests.Response, url: str, auth_tries: int) -> bool:
+        """401 lan thu `auth_tries` (dem tu 0): ghi canh bao, ngu, tra True neu con duoc thu lai."""
+        if resp.status_code != 401 or auth_tries >= len(AUTH_RETRY_WAITS):
+            return False
+        wait = AUTH_RETRY_WAITS[auth_tries]
+        logger.warning(
+            f"Apple API 401 for {_url_path(url)}: {_apple_error_summary(resp)} "
+            f"-- retry {auth_tries + 1}/{len(AUTH_RETRY_WAITS)} in {wait}s with a fresh token."
+        )
+        time.sleep(wait)
+        return True
 
     def _get(
         self,
@@ -160,6 +176,7 @@ class AppStoreClient:
         allow_404: bool = False,
     ) -> requests.Response:
         """GET with retry + rate-limit handling."""
+        auth_tries = 0
         for attempt in range(MAX_RETRIES):
             try:
                 resp = requests.get(
@@ -180,6 +197,9 @@ class AppStoreClient:
                     logger.warning(f"429 RATE_LIMIT_EXCEEDED. Waiting {wait}s (attempt {attempt+1}).")
                     time.sleep(wait)
                     continue
+                if self._should_retry_auth(resp, url, auth_tries):
+                    auth_tries += 1
+                    continue
                 self._raise_or_log_error(resp, url)
                 resp.raise_for_status()
 
@@ -195,6 +215,7 @@ class AppStoreClient:
 
     def _post(self, url: str, body: Dict, allow_403: bool = False) -> requests.Response:
         """POST with retry."""
+        auth_tries = 0
         for attempt in range(MAX_RETRIES):
             try:
                 resp = requests.post(
@@ -210,6 +231,9 @@ class AppStoreClient:
                     wait = BACKOFF_BASE ** attempt
                     logger.warning(f"429 RATE_LIMIT_EXCEEDED on POST. Waiting {wait}s.")
                     time.sleep(wait)
+                    continue
+                if self._should_retry_auth(resp, url, auth_tries):
+                    auth_tries += 1
                     continue
                 self._raise_or_log_error(resp, url)
                 resp.raise_for_status()

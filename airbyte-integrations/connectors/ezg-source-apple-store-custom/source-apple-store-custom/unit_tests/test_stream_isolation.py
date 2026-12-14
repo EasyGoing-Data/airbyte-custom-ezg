@@ -116,7 +116,7 @@ def test_job_fails_when_no_stream_completes(no_sleep, caplog):
     assert "reported as succeeded" not in caplog.text
 
 
-def test_job_still_fails_when_apple_rejects_a_vendor(no_sleep, caplog):
+def test_job_succeeds_when_apple_rejects_only_some_vendors(no_sleep, caplog):
     fake = FakeAppleFinance(detail_payload=_file(ROWS, SUMMARY))
     fake.rejected = {"BADKEY"}
 
@@ -124,11 +124,25 @@ def test_job_still_fails_when_apple_rejects_a_vendor(no_sleep, caplog):
         messages, error = _read_with(fake, "summary_sales", "financial_report_detail", vendors=(BAD, GOOD))
 
     # FakeAppleFinance chi tu choi vendor o summary_sales; financial_report_detail van chay xong.
-    assert error is not None                                   # vendor bi tu choi -> failed nhu cu
+    assert error is None                                       # 0.9.5: con vendor lanh -> succeeded
     assert [r["_vendor_id_"] for r in _records(messages, "summary_sales")] == ["222"]
+    assert _statuses(messages, "summary_sales")[-1] == "INCOMPLETE"
     assert _statuses(messages, "financial_report_detail")[-1] == "COMPLETE"
-    assert len(_error_traces(messages)) == 1
-    assert "Apple rejected 1 of 2 vendor(s)" in _error_traces(messages)[0]
+    assert _error_traces(messages) == []
+    assert "Apple rejected 1 of 2 vendor(s)" in caplog.text
+    assert "reported as succeeded" in caplog.text
+
+
+def test_job_fails_when_apple_rejects_every_vendor_of_a_stream(no_sleep, caplog):
+    fake = FakeAppleFinance(detail_payload=_file(ROWS, SUMMARY))
+    fake.rejected = {"BADKEY"}
+
+    with caplog.at_level(logging.WARNING, logger="airbyte"):
+        messages, error = _read_with(fake, "summary_sales", "financial_report_detail", vendors=(BAD,))
+
+    assert error is not None                                   # khong vendor nao keo duoc -> failed
+    assert _statuses(messages, "financial_report_detail")[-1] == "COMPLETE"
+    assert "Apple rejected 1 of 1 vendor(s)" in _error_traces(messages)[0]
     assert "reported as succeeded" not in caplog.text
 
 
