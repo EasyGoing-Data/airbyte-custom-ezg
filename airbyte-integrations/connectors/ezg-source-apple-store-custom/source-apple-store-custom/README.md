@@ -64,12 +64,15 @@ docker run --rm -v $(pwd)/secrets:/secrets dataezg/source-apple-store-custom:0.1
 Áp dụng cho `summary_sales`, `financial_report`, `financial_report_detail` khi Apple trả
 **401 / 403** cho một vendor (khoá bị thu hồi, thiếu quyền, thoả thuận chưa chấp nhận...):
 
-- Không retry 401 / 403. Log ghi mã lỗi của Apple, ví dụ
-  `FORBIDDEN.REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED`.
+- 403: không retry. 401: thử lại thêm 2 lần (chờ 10s, 30s, mỗi lần tạo token mới) rồi mới coi
+  là bị từ chối (từ 0.9.5; Apple đôi khi treo ~60s rồi trả 401 `NOT_AUTHORIZED` dù key vẫn
+  đúng). Log ghi mã lỗi của Apple, ví dụ `FORBIDDEN.REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED`.
 - `check`: thử mọi vendor. Còn ít nhất 1 vendor gọi được thì PASS (log cảnh báo vendor lỗi);
   mọi vendor đều bị từ chối thì FAIL. Lỗi khác (thiếu trường, lỗi mạng) vẫn FAIL ngay.
 - `read`: bỏ qua vendor bị từ chối, các vendor còn lại vẫn đọc và lưu cursor. Hết stream thì
-  báo lỗi nêu tên vendor, nên **job vẫn kết thúc `failed`** (không im lặng thiếu dữ liệu).
+  stream mang trạng thái `INCOMPLETE` và log nêu tên vendor. Từ 0.9.5: nếu còn vendor kéo được
+  thì job **`succeeded`** kèm WARNING (trước đó job `failed` khiến Airbyte bỏ luôn dữ liệu đã kéo
+  của các vendor lành); mọi vendor đều bị từ chối ở một stream thì job `failed`.
 - Cursor lưu theo từng vendor, nên khi Apple thông lại, lần sync sau tự đọc bù từ
   `cursor - lookback_days` của vendor đó.
 
@@ -94,12 +97,12 @@ toàn bộ phần sau của file mà không báo gì.
   các stream còn lại vẫn chạy hết và lưu cursor.
 - Cuối lượt log `WARNING sync finished with failed stream(s): ... Streams synced normally: ...`.
 - Kết quả job khi có stream lỗi:
-  - Còn ít nhất 1 stream chạy xong và lỗi không phải do Apple từ chối vendor: job **`succeeded`**,
+  - Còn ít nhất 1 stream chạy xong hoặc chỉ bị từ chối một phần vendor: job **`succeeded`**,
     lỗi chỉ nằm trong log (`WARNING stream '<tên>' error: ...`, kèm
     `Job is reported as succeeded; check the warnings above`). Stream lỗi vẫn mang trạng thái
     `INCOMPLETE`. Muốn biết có stream lỗi phải xem log của job.
-  - Apple từ chối vendor (401 / 403): job `failed` như mục trên.
-  - Không stream nào chạy xong: job `failed`.
+  - Apple từ chối mọi vendor ở ít nhất 1 stream: job `failed`.
+  - Không stream nào chạy xong hay kéo được vendor nào: job `failed`.
 
 ## Test
 

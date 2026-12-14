@@ -7,6 +7,7 @@ streams(): returns stream instances with per-vendor lazy clients and
 """
 
 import logging
+import re
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from airbyte_cdk.models import AirbyteMessage, AirbyteStreamStatus, Type as MessageType
@@ -51,6 +52,19 @@ def _to_bool(value: Any, default: bool = False) -> bool:
     return str(value).strip().lower() in ("true", "1", "yes")
 
 
+_REJECTION_RE = re.compile(
+    r"Stream (\S+): " + re.escape(VENDOR_REJECTED_MARKER) + r" (\d+) of (\d+) vendor"
+)
+
+
+def _parse_vendor_rejection(message: str) -> Optional[Tuple[str, int, int]]:
+    """'Stream X: Apple rejected 1 of 2 vendor(s): ...' -> ('X', 1, 2); khong khop -> None."""
+    match = _REJECTION_RE.search(message)
+    if not match:
+        return None
+    return match.group(1), int(match.group(2)), int(match.group(3))
+
+
 class SourceAppleAppStore(AbstractSource):
 
     @property
@@ -65,12 +79,17 @@ class SourceAppleAppStore(AbstractSource):
           - Co it nhat 1 stream chay xong va loi KHONG phai do Apple tu choi vendor
             -> job `succeeded`, loi chi nam trong log dang WARNING (khong phat error trace,
                khong nem loi tong cua CDK). Stream loi van mang trang thai INCOMPLETE.
-          - Apple tu choi vendor (401 / 403) -> job `failed` nhu cu.
-          - Khong stream nao chay xong -> job `failed`.
+          - Apple tu choi MOT PHAN vendor o 1 stream (vendor khac van keo duoc)
+            -> stream INCOMPLETE nhung tinh la co tien trien; job `succeeded` + WARNING
+               neu ro ten vendor. (Truoc day job `failed`: Airbyte bo ca du lieu cua
+               vendor lanh vi source thoat ma 1.)
+          - Apple tu choi TAT CA vendor o it nhat 1 stream -> job `failed`.
+          - Khong stream nao co tien trien (COMPLETE hoac tu choi mot phan) -> job `failed`.
         """
         finished: Dict[str, str] = {}
         held_errors: List[AirbyteMessage] = []     # error trace cua stream loi thuong, chua phat
-        vendor_rejected = False
+        all_vendors_rejected = False
+        partly_rejected: List[str] = []            # stream con keo duoc it nhat 1 vendor
         try:
             for message in super().read(logger, config, catalog, state):
                 trace = message.trace if message.type == MessageType.TRACE else None
@@ -84,9 +103,12 @@ class SourceAppleAppStore(AbstractSource):
                                 f"continuing with the remaining streams."
                             )
                 elif trace and trace.type == TraceType.ERROR and trace.error:
-                    if VENDOR_REJECTED_MARKER in (trace.error.message or ""):
-                        vendor_rejected = True
+                    rejected = _parse_vendor_rejection(trace.error.message or "")
+                    if rejected and rejected[1] >= rejected[2]:
+                        all_vendors_rejected = True     # khong vendor nao keo duoc -> failed
                     else:
+                        if rejected:
+                            partly_rejected.append(rejected[0])
                         held_errors.append(message)     # quyet dinh phat hay khong o cuoi luot
                         continue
                 yield message
@@ -97,7 +119,7 @@ class SourceAppleAppStore(AbstractSource):
                 f"WARNING sync finished with failed stream(s): {', '.join(failed) or '(unknown)'}. "
                 f"Streams synced normally: {', '.join(ok) or '(none)'}."
             )
-            if vendor_rejected or not ok:
+            if all_vendors_rejected or not (ok or partly_rejected):
                 yield from held_errors
                 logger.warning(summary)
                 raise

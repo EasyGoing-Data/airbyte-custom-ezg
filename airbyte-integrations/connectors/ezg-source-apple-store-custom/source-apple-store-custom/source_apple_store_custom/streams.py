@@ -189,7 +189,8 @@ class BaseAppStoreStream(Stream, IncrementalMixin, ABC):
     #   2. Sau slice cuoi, _vendor_slices() raise AirbyteTracedException neu co
     #      vendor bi bo qua. CDK da phat state sau tung slice truoc do, nen du lieu
     #      va cursor cua vendor lanh van duoc giu; stream ket thuc INCOMPLETE va
-    #      job ket thuc failed, neu ro ten vendor (khong im lang thieu du lieu).
+    #      job succeeded + WARNING neu con vendor keo duoc, failed neu moi vendor deu
+    #      bi tu choi (xem SourceAppleAppStore.read); luon neu ro ten vendor.
 
     def _vendor_slices(self) -> Iterable[Mapping[str, Any]]:
         """Moi vendor 1 slice; het slice thi bao loi neu co vendor bi Apple tu choi."""
