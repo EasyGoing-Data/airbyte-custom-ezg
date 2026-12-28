@@ -1,0 +1,498 @@
+spec:
+  type: Spec
+  connection_specification:
+    type: object
+    $schema: http://json-schema.org/draft-07/schema#
+    required:
+    - api_token
+    - app_ids
+    - backwards_day
+    properties:
+      app_ids:
+        type: array
+        items:
+          type: string
+        order: 1
+        title: App IDs
+      timezone:
+        type: string
+        order: 3
+        title: Timezone
+      api_token:
+        type: string
+        order: 0
+        title: API Token V2
+        airbyte_secret: true
+      backwards_day:
+        type: number
+        order: 2
+        title: Backwards Day
+        description: 'Backfill: 180. Daily sync: 60'
+    additionalProperties: true
+type: DeclarativeSource
+check:
+  type: CheckStream
+  stream_names:
+  - partners_by_date
+  - geo_by_date
+streams:
+- name: partners_by_date
+  type: DeclarativeStream
+  retriever:
+    type: SimpleRetriever
+    decoder:
+      type: CsvDecoder
+      encoding: utf-8
+      delimiter: ','
+    requester:
+      url: https://hq1.appsflyer.com/api/agg-data/export/app/{{ stream_partition.app_id
+        }}/partners_by_date_report/v5
+      type: HttpRequester
+      http_method: GET
+      authenticator:
+        $ref: '#/definitions/linked/HttpRequester/authenticator'
+      request_headers:
+        $ref: '#/definitions/linked/HttpRequester/request_headers'
+      request_parameters:
+        $ref: '#/definitions/linked/HttpRequester/request_parameters'
+    record_selector:
+      type: RecordSelector
+      extractor:
+        type: DpathExtractor
+        field_path: []
+    partition_router:
+      type: ListPartitionRouter
+      values: '{{ config[''app_ids''] }}'
+      cursor_field: app_id
+  schema_loader:
+    type: InlineSchemaLoader
+    schema:
+      type: object
+      $schema: http://json-schema.org/schema#
+      properties:
+        CTR:
+          type:
+          - string
+          - 'null'
+        ROI:
+          type:
+          - string
+          - 'null'
+        ARPU:
+          type:
+          - string
+          - 'null'
+        Date:
+          type:
+          - string
+          - 'null'
+        Clicks:
+          type:
+          - string
+          - 'null'
+        app_id:
+          type:
+          - string
+          - 'null'
+        Installs:
+          type:
+          - string
+          - 'null'
+        Sessions:
+          type:
+          - string
+          - 'null'
+        Total Cost:
+          type:
+          - string
+          - 'null'
+        Impressions:
+          type:
+          - string
+          - 'null'
+        Loyal Users:
+          type:
+          - string
+          - 'null'
+        Average eCPI:
+          type:
+          - string
+          - 'null'
+        Campaign (c):
+          type:
+          - string
+          - 'null'
+        Total Revenue:
+          type:
+          - string
+          - 'null'
+        Conversion Rate:
+          type:
+          - string
+          - 'null'
+        Media Source (pid):
+          type:
+          - string
+          - 'null'
+        Agency/PMD (af_prt):
+          type:
+          - string
+          - 'null'
+        Loyal Users/Installs:
+          type:
+          - string
+          - 'null'
+        af_purchase (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_purchase (Unique users):
+          type:
+          - string
+          - 'null'
+        af_purchase (Event counter):
+          type:
+          - string
+          - 'null'
+        af_ad_revenue (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_ad_revenue (Unique users):
+          type:
+          - string
+          - 'null'
+        af_first_open (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_first_open (Unique users):
+          type:
+          - string
+          - 'null'
+        af_ad_complete (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_ad_complete (Unique users):
+          type:
+          - string
+          - 'null'
+        af_ad_revenue (Event counter):
+          type:
+          - string
+          - 'null'
+        af_first_open (Event counter):
+          type:
+          - string
+          - 'null'
+        af_ad_complete (Event counter):
+          type:
+          - string
+          - 'null'
+        af_ad_impression (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_ad_impression (Unique users):
+          type:
+          - string
+          - 'null'
+        af_ad_impression (Event counter):
+          type:
+          - string
+          - 'null'
+        af_repeated_purchase (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_repeated_purchase (Unique users):
+          type:
+          - string
+          - 'null'
+        af_repeated_purchase (Event counter):
+          type:
+          - string
+          - 'null'
+        af_app_opened_monetized (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_app_opened_monetized (Unique users):
+          type:
+          - string
+          - 'null'
+        af_ad_complete_monetized (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_ad_complete_monetized (Unique users):
+          type:
+          - string
+          - 'null'
+        af_app_opened_monetized (Event counter):
+          type:
+          - string
+          - 'null'
+        af_ad_complete_monetized (Event counter):
+          type:
+          - string
+          - 'null'
+      additionalProperties: true
+  transformations:
+  - type: AddFields
+    fields:
+    - path:
+      - app_id
+      type: AddedFieldDefinition
+      value: '{{ stream_slice[''app_id''] }}'
+- name: geo_by_date
+  type: DeclarativeStream
+  retriever:
+    type: SimpleRetriever
+    decoder:
+      type: CsvDecoder
+      encoding: utf-8
+      delimiter: ','
+    requester:
+      url: https://hq1.appsflyer.com/api/agg-data/export/app/{{ stream_partition.app_id
+        }}/geo_by_date_report/v5
+      type: HttpRequester
+      http_method: GET
+      authenticator:
+        $ref: '#/definitions/linked/HttpRequester/authenticator'
+      request_headers:
+        $ref: '#/definitions/linked/HttpRequester/request_headers'
+      request_parameters:
+        $ref: '#/definitions/linked/HttpRequester/request_parameters'
+    record_selector:
+      type: RecordSelector
+      extractor:
+        type: DpathExtractor
+        field_path: []
+    partition_router:
+      type: ListPartitionRouter
+      values: '{{ config[''app_ids''] }}'
+      cursor_field: app_id
+  schema_loader:
+    type: InlineSchemaLoader
+    schema:
+      type: object
+      $schema: http://json-schema.org/schema#
+      properties:
+        CTR:
+          type:
+          - string
+          - 'null'
+        ROI:
+          type:
+          - string
+          - 'null'
+        ARPU:
+          type:
+          - string
+          - 'null'
+        Date:
+          type:
+          - string
+          - 'null'
+        Clicks:
+          type:
+          - string
+          - 'null'
+        app_id:
+          type:
+          - string
+          - 'null'
+        Country:
+          type:
+          - string
+          - 'null'
+        Installs:
+          type:
+          - string
+          - 'null'
+        Sessions:
+          type:
+          - string
+          - 'null'
+        Total Cost:
+          type:
+          - string
+          - 'null'
+        Impressions:
+          type:
+          - string
+          - 'null'
+        Loyal Users:
+          type:
+          - string
+          - 'null'
+        Average eCPI:
+          type:
+          - string
+          - 'null'
+        Campaign (c):
+          type:
+          - string
+          - 'null'
+        Total Revenue:
+          type:
+          - string
+          - 'null'
+        Conversion Rate:
+          type:
+          - string
+          - 'null'
+        Media Source (pid):
+          type:
+          - string
+          - 'null'
+        Agency/PMD (af_prt):
+          type:
+          - string
+          - 'null'
+        Loyal Users/Installs:
+          type:
+          - string
+          - 'null'
+        af_purchase (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_purchase (Unique users):
+          type:
+          - string
+          - 'null'
+        af_purchase (Event counter):
+          type:
+          - string
+          - 'null'
+        af_ad_revenue (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_ad_revenue (Unique users):
+          type:
+          - string
+          - 'null'
+        af_first_open (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_first_open (Unique users):
+          type:
+          - string
+          - 'null'
+        af_ad_complete (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_ad_complete (Unique users):
+          type:
+          - string
+          - 'null'
+        af_ad_revenue (Event counter):
+          type:
+          - string
+          - 'null'
+        af_first_open (Event counter):
+          type:
+          - string
+          - 'null'
+        af_ad_complete (Event counter):
+          type:
+          - string
+          - 'null'
+        af_ad_impression (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_ad_impression (Unique users):
+          type:
+          - string
+          - 'null'
+        af_ad_impression (Event counter):
+          type:
+          - string
+          - 'null'
+        af_repeated_purchase (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_repeated_purchase (Unique users):
+          type:
+          - string
+          - 'null'
+        af_repeated_purchase (Event counter):
+          type:
+          - string
+          - 'null'
+        af_app_opened_monetized (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_app_opened_monetized (Unique users):
+          type:
+          - string
+          - 'null'
+        af_ad_complete_monetized (Sales in USD):
+          type:
+          - string
+          - 'null'
+        af_ad_complete_monetized (Unique users):
+          type:
+          - string
+          - 'null'
+        af_app_opened_monetized (Event counter):
+          type:
+          - string
+          - 'null'
+        af_ad_complete_monetized (Event counter):
+          type:
+          - string
+          - 'null'
+      additionalProperties: true
+  transformations:
+  - type: AddFields
+    fields:
+    - path:
+      - app_id
+      type: AddedFieldDefinition
+      value: '{{ stream_slice[''app_id''] }}'
+version: 7.10.0
+metadata:
+  testedStreams:
+    geo_by_date:
+      isStale: false
+      hasRecords: true
+      streamHash: 51a6a09a386cff5c5f83e574dc3edce242ca024a
+      hasResponse: true
+      primaryKeysAreUnique: true
+      primaryKeysArePresent: true
+      responsesAreSuccessful: true
+    partners_by_date:
+      isStale: false
+      hasRecords: true
+      streamHash: aefb0643077c992bf592593ef793ec3dcbe9d294
+      hasResponse: true
+      primaryKeysAreUnique: true
+      primaryKeysArePresent: true
+      responsesAreSuccessful: true
+  autoImportSchema:
+    geo_by_date: true
+    partners_by_date: true
+definitions:
+  linked:
+    HttpRequester:
+      authenticator:
+        type: BearerAuthenticator
+        api_token: '{{ config[''api_token''] }}'
+      request_headers:
+        accept: text/csv
+        accept-encoding: identity
+      request_parameters:
+        to: '{{ now_utc().strftime(''%Y-%m-%d'') }}'
+        from: '{{ (now_utc() - duration(''P'' ~ config[''backwards_day''] ~ ''D'')).strftime(''%Y-%m-%d'')
+          }}'
+        timezone: '{{ config[''timezone''] or ''UTC'' }}'
