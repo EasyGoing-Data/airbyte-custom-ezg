@@ -515,6 +515,389 @@ streams:
   - Media Source (pid)
   - Agency/PMD (af_prt)
   - app_id
+- name: master_ua_retention
+  type: DeclarativeStream
+  retriever:
+    type: SimpleRetriever
+    requester:
+      url: https://hq1.appsflyer.com/api/master-agg-data/v4/app/{{ stream_partition.app_id
+        }}
+      type: HttpRequester
+      http_method: GET
+      authenticator:
+        $ref: '#/definitions/linked/HttpRequester/authenticator'
+      error_handler:
+        type: CustomErrorHandler
+        class_name: source_appsflyer_aggregate.components.SkipAppErrorHandler
+        max_retries: 2
+        backoff_strategies:
+        - type: ConstantBackoffStrategy
+          backoff_time_in_seconds: 75
+        response_filters:
+        - type: HttpResponseFilter
+          action: RETRY
+          http_codes:
+          - 403
+          - 404
+          - 416
+          - 429
+      request_parameters:
+        kpis: installs,cost,revenue,roi,arpu_ltv,loyal_users,average_ecpi,retention_day_1,retention_day_3,retention_day_7,retention_day_14,retention_day_30
+        format: json
+        groupings: app_id,pid,af_prt,c,af_c_id,af_adset,af_adset_id,af_ad,af_ad_id,af_channel,install_time,geo
+    record_selector:
+      type: RecordSelector
+      extractor:
+        type: DpathExtractor
+        field_path: []
+    partition_router:
+      type: ListPartitionRouter
+      values: '{{ config[''app_ids''] }}'
+      cursor_field: app_id
+  primary_key:
+  - App ID
+  - Media Source
+  - Partner
+  - Campaign
+  - Campaign ID
+  - Adset
+  - Adset ID
+  - Ad
+  - Ad ID
+  - Channel
+  - Install Time
+  - GEO
+  schema_loader:
+    type: InlineSchemaLoader
+    schema:
+      type: object
+      $schema: http://json-schema.org/schema#
+      required:
+      - App ID
+      - Media Source
+      - Partner
+      - Campaign
+      - Campaign ID
+      - Adset
+      - Adset ID
+      - Ad
+      - Ad ID
+      - Channel
+      - Install Time
+      - GEO
+      properties:
+        Ad:
+          type: string
+        GEO:
+          type: string
+        ROI:
+          type:
+          - string
+          - 'null'
+        Cost:
+          type:
+          - string
+          - 'null'
+        Ad ID:
+          type:
+          - string
+          - 'null'
+        Adset:
+          type: string
+        App ID:
+          type: string
+        Channel:
+          type: string
+        Partner:
+          type: string
+        Revenue:
+          type:
+          - string
+          - 'null'
+        Adset ID:
+          type:
+          - string
+          - 'null'
+        Campaign:
+          type: string
+        Installs:
+          type:
+          - string
+          - 'null'
+        ARPU (LTV):
+          type:
+          - string
+          - 'null'
+        Campaign ID:
+          type:
+          - string
+          - 'null'
+        Loyal Users:
+          type:
+          - string
+          - 'null'
+        Average eCPI:
+          type:
+          - string
+          - 'null'
+        Install Time:
+          type: string
+        Media Source:
+          type: string
+        Retention Day 1:
+          type:
+          - string
+          - 'null'
+        Retention Day 3:
+          type:
+          - string
+          - 'null'
+        Retention Day 7:
+          type:
+          - string
+          - 'null'
+        Retention Day 14:
+          type:
+          - string
+          - 'null'
+        Retention Day 30:
+          type:
+          - string
+          - 'null'
+      additionalProperties: true
+  incremental_sync:
+    step: P28D
+    type: DatetimeBasedCursor
+    cursor_field: Install Time
+    end_datetime:
+      type: MinMaxDatetime
+      datetime: '{{ now_utc().strftime(''%Y-%m-%d'') }}'
+      datetime_format: '%Y-%m-%d'
+    start_datetime:
+      type: MinMaxDatetime
+      datetime: '{{ (now_utc() - duration(''P'' ~ (config.get(''number_days_backward'')
+        or 62) ~ ''D'')).strftime(''%Y-%m-%d'') }}'
+      datetime_format: '%Y-%m-%d'
+    datetime_format: '%Y-%m-%d'
+    end_time_option:
+      type: RequestOption
+      field_name: to
+      inject_into: request_parameter
+    start_time_option:
+      type: RequestOption
+      field_name: from
+      inject_into: request_parameter
+    cursor_granularity: P1D
+    cursor_datetime_formats:
+    - '%Y-%m-%d'
+- name: master_activity
+  type: DeclarativeStream
+  retriever:
+    type: SimpleRetriever
+    requester:
+      url: https://hq1.appsflyer.com/api/master-agg-data/v4/app/{{ stream_partition.app_id
+        }}
+      type: HttpRequester
+      http_method: GET
+      authenticator:
+        $ref: '#/definitions/linked/HttpRequester/authenticator'
+      error_handler:
+        type: CustomErrorHandler
+        class_name: source_appsflyer_aggregate.components.SkipAppErrorHandler
+        max_retries: 2
+        backoff_strategies:
+        - type: ConstantBackoffStrategy
+          backoff_time_in_seconds: 75
+        response_filters:
+        - type: HttpResponseFilter
+          action: RETRY
+          http_codes:
+          - 403
+          - 404
+          - 416
+          - 429
+      request_parameters:
+        kpis: activity_average_dau,activity_average_mau,activity_average_dau_mau_rate,activity_average_arpdau,activity_sessions,activity_revenue,activity_event_counter_af_first_open,activity_event_counter_af_ad_complete,activity_event_counter_af_purchase,activity_event_counter_af_ad_revenue,activity_sales_in_usd_af_ad_complete,activity_sales_in_usd_af_purchase,activity_sales_in_usd_af_ad_revenue,activity_average_unique_users_af_first_open,activity_average_unique_users_af_ad_complete,activity_average_unique_users_af_purchase,activity_average_unique_users_af_ad_revenue,
+          activity_average_unique_users_af_purchase_refund,activity_event_counter_af_purchase_refund,activity_sales_in_usd_af_purchase_refund
+        format: json
+        groupings: app_id,pid,af_prt,c,af_c_id,af_adset,af_adset_id,af_ad,af_ad_id,af_channel,install_time,geo
+    record_selector:
+      type: RecordSelector
+      extractor:
+        type: DpathExtractor
+        field_path: []
+    partition_router:
+      type: ListPartitionRouter
+      values: '{{ config[''app_ids''] }}'
+      cursor_field: app_id
+  primary_key:
+  - App ID
+  - Media Source
+  - Partner
+  - Campaign
+  - Campaign ID
+  - Adset
+  - Adset ID
+  - Ad
+  - Ad ID
+  - Channel
+  - Install Time
+  - GEO
+  schema_loader:
+    type: InlineSchemaLoader
+    schema:
+      type: object
+      $schema: http://json-schema.org/schema#
+      required:
+      - App ID
+      - Media Source
+      - Partner
+      - Campaign
+      - Campaign ID
+      - Adset
+      - Adset ID
+      - Ad
+      - Ad ID
+      - Channel
+      - Install Time
+      - GEO
+      properties:
+        Ad:
+          type: string
+        GEO:
+          type: string
+        Ad ID:
+          type:
+          - string
+          - 'null'
+        Adset:
+          type: string
+        ARPDAU:
+          type:
+          - string
+          - 'null'
+        App ID:
+          type: string
+        Channel:
+          type: string
+        Partner:
+          type: string
+        Adset ID:
+          type:
+          - string
+          - 'null'
+        Campaign:
+          type: string
+        Campaign ID:
+          type:
+          - string
+          - 'null'
+        Install Time:
+          type: string
+        Media Source:
+          type: string
+        Activity Revenue:
+          type:
+          - string
+          - 'null'
+        Activity Sessions:
+          type:
+          - string
+          - 'null'
+        Activity Average DAU:
+          type:
+          - string
+          - 'null'
+        Activity Average MAU:
+          type:
+          - string
+          - 'null'
+        Average DAU/MAU Rate:
+          type:
+          - string
+          - 'null'
+        Activity - Sales in USD - af_purchase:
+          type:
+          - string
+          - 'null'
+        Activity - Event Counter - af_purchase:
+          type:
+          - string
+          - 'null'
+        Activity - Sales in USD - af_ad_revenue:
+          type:
+          - string
+          - 'null'
+        Activity - Event Counter - af_ad_revenue:
+          type:
+          - string
+          - 'null'
+        Activity - Event Counter - af_first_open:
+          type:
+          - string
+          - 'null'
+        Activity - Sales in USD - af_ad_complete:
+          type:
+          - string
+          - 'null'
+        Activity - Event Counter - af_ad_complete:
+          type:
+          - string
+          - 'null'
+        Activity - Sales in USD - af_purchase_refund:
+          type:
+          - string
+          - 'null'
+        Activity - Average Unique Users - af_purchase:
+          type:
+          - string
+          - 'null'
+        Activity - Event Counter - af_purchase_refund:
+          type:
+          - string
+          - 'null'
+        Activity - Average Unique Users - af_ad_revenue:
+          type:
+          - string
+          - 'null'
+        Activity - Average Unique Users - af_first_open:
+          type:
+          - string
+          - 'null'
+        Activity - Average Unique Users - af_ad_complete:
+          type:
+          - string
+          - 'null'
+        Activity - Average Unique Users - af_purchase_refund:
+          type:
+          - string
+          - 'null'
+      additionalProperties: true
+  incremental_sync:
+    step: P28D
+    type: DatetimeBasedCursor
+    cursor_field: Install Time
+    end_datetime:
+      type: MinMaxDatetime
+      datetime: '{{ now_utc().strftime(''%Y-%m-%d'') }}'
+      datetime_format: '%Y-%m-%d'
+    start_datetime:
+      type: MinMaxDatetime
+      datetime: '{{ (now_utc() - duration(''P'' ~ (config.get(''number_days_backward'')
+        or 62) ~ ''D'')).strftime(''%Y-%m-%d'') }}'
+      datetime_format: '%Y-%m-%d'
+    datetime_format: '%Y-%m-%d'
+    end_time_option:
+      type: RequestOption
+      field_name: to
+      inject_into: request_parameter
+    start_time_option:
+      type: RequestOption
+      field_name: from
+      inject_into: request_parameter
+    cursor_granularity: P1D
+    cursor_datetime_formats:
+    - '%Y-%m-%d'
 version: 7.10.0
 definitions:
   linked:
