@@ -166,10 +166,10 @@ def _statuses(messages, stream):
             and m["trace"]["stream_status"]["stream_descriptor"]["name"] == stream]
 
 
-# ─── client: 401 / 403 khong retry, co ma loi cua Apple ───────────────────────
+# ─── client: 403 khong retry; 401 thu lai 2 lan; co ma loi cua Apple ──────────
 
-@pytest.mark.parametrize("status", [401, 403])
-def test_auth_error_is_not_retried_and_carries_apple_code(no_sleep, status):
+def test_403_is_not_retried_and_carries_apple_code(no_sleep):
+    status = 403
     fake = FakeApple(rejected_status=status)
     with patch.object(client_module.requests, "get", side_effect=fake.get), \
          patch.object(AppStoreClient, "_auth_headers",
@@ -183,6 +183,42 @@ def test_auth_error_is_not_retried_and_carries_apple_code(no_sleep, status):
     assert raised.value.status_code == status
     assert AGREEMENT_CODE in str(raised.value)
     assert "?" not in raised.value.url          # khong kem query string
+
+
+def test_401_is_retried_twice_then_raises(no_sleep, caplog):
+    fake = FakeApple(rejected_status=401)
+    with patch.object(client_module.requests, "get", side_effect=fake.get), \
+         patch.object(AppStoreClient, "_auth_headers",
+                      lambda self: {"Authorization": f"Bearer {self._key_id}"}), \
+         caplog.at_level(logging.WARNING, logger="airbyte"):
+        client = AppStoreClient("BADKEY", "issuer", "key")
+        with pytest.raises(AppStoreAuthError) as raised:
+            client.list_apps()
+
+    assert len(fake.calls) == 1 + len(client_module.AUTH_RETRY_WAITS)
+    assert [c.args[0] for c in no_sleep.call_args_list] == list(client_module.AUTH_RETRY_WAITS)
+    assert raised.value.status_code == 401
+    assert "retry 1/2" in caplog.text and "retry 2/2" in caplog.text
+
+
+def test_transient_401_recovers_on_retry(no_sleep):
+    """Apple tra 401 gia 1 lan, lan thu lai thi qua."""
+    fake  = FakeApple(rejected=())
+    first = {"done": False}
+
+    def flaky(url, headers=None, params=None, timeout=None):
+        if not first["done"]:
+            first["done"] = True
+            return FakeResponse(401, json_body={"errors": [{"code": "NOT_AUTHORIZED"}]}, url=url)
+        return fake.get(url, headers=headers, params=params, timeout=timeout)
+
+    with patch.object(client_module.requests, "get", side_effect=flaky), \
+         patch.object(AppStoreClient, "_auth_headers",
+                      lambda self: {"Authorization": f"Bearer {self._key_id}"}):
+        apps = AppStoreClient("GOODKEY", "issuer", "key").list_apps()
+
+    assert len(apps) == 1
+    assert [c.args[0] for c in no_sleep.call_args_list] == [client_module.AUTH_RETRY_WAITS[0]]
 
 
 def test_server_error_is_still_retried_and_body_is_logged(no_sleep, caplog):
@@ -254,7 +290,7 @@ def test_check_still_fails_on_missing_field(apple):
 STREAMS = ("summary_sales", "financial_report", "financial_report_detail")
 
 
-def test_read_skips_rejected_vendor_keeps_good_vendor_and_fails_job(apple, no_sleep):
+def test_read_skips_rejected_vendor_keeps_good_vendor_and_job_succeeds(apple, no_sleep, caplog):
     # Vendor loi dung TRUOC, giong cau hinh that (Bang Hai Le truoc Deviloper).
     messages, error = _run_read(_config([BAD, GOOD]), _catalog(*STREAMS))
 
@@ -273,14 +309,15 @@ def test_read_skips_rejected_vendor_keeps_good_vendor_and_fails_job(apple, no_sl
     for stream in STREAMS:
         assert _statuses(messages, stream)[-1] == "INCOMPLETE", stream
 
-    # 4. Job that bai, loi neu ten vendor va ma loi cua Apple.
-    assert error is not None
+    # 4. Tu 0.9.5: con vendor keo duoc -> job succeeded (khong error trace), log WARNING
+    #    neu ten vendor va ma loi cua Apple. (0.9.4: job failed -> Airbyte bo ca du lieu lanh.)
+    assert error is None
     traces = [m["trace"]["error"]["message"] for m in messages
               if m["type"] == "TRACE" and m["trace"]["type"] == "ERROR"]
-    assert len(traces) == len(STREAMS)
-    assert all("Bad Vendor" in t and "(111)" in t and AGREEMENT_CODE in t for t in traces)
-    assert all("Good Vendor" not in t for t in traces)
-    assert all("The other 1 vendor(s) were synced." in t for t in traces)
+    assert traces == []
+    assert "Bad Vendor" in caplog.text and "(111)" in caplog.text and AGREEMENT_CODE in caplog.text
+    assert "The other 1 vendor(s) were synced." in caplog.text
+    assert "Job is reported as succeeded" in caplog.text
 
     # 5. Vendor loi: 1 lan discovery + 1 lan moi stream, khong retry, khong sleep.
     assert len(apple.calls_for("BADKEY")) == 1 + len(STREAMS)
@@ -293,7 +330,7 @@ def test_read_with_rejected_vendor_last_gives_same_result(apple):
     assert [r["_vendor_id_"] for r in _records(messages, "summary_sales")] == ["222"]
     assert _states(messages, "summary_sales")[-1] == {"222": {"_Begin_Date_": _yesterday()}}
     assert _statuses(messages, "summary_sales")[-1] == "INCOMPLETE"
-    assert error is not None
+    assert error is None
 
 
 def test_read_all_vendors_healthy_completes(no_sleep):
