@@ -12,6 +12,15 @@ from airbyte_cdk.sources.streams.http.error_handlers import ErrorResolution, Res
 SKIPPED: Dict[tuple, str] = {}
 MAX_CONSECUTIVE_SKIPS = 3
 URL_RE = re.compile(r"/app/([^/]+)/(\w+)_report/")
+MASTER_RE = re.compile(r"/master-agg-data/v4/app/([^/?]+)\?")
+
+
+def app_and_report(url: str) -> Optional[tuple]:
+    if m := URL_RE.search(url):
+        return m.groups()
+    if m := MASTER_RE.search(url):  # 2 bao cao Master chung duong dan, chi khac kpis
+        return m.group(1), "master_activity" if "activity_sessions" in url else "master_ua_retention"
+    return None
 
 
 @dataclass
@@ -26,7 +35,7 @@ class SkipAppErrorHandler(DefaultErrorHandler):
     def interpret_response(self, response_or_exception: Optional[Union[requests.Response, Exception]]) -> ErrorResolution:
         resolution = super().interpret_response(response_or_exception)
         url = getattr(getattr(response_or_exception, "request", None), "url", None) or ""
-        match = URL_RE.search(url)
+        match = app_and_report(url)
         if resolution.response_action == ResponseAction.SUCCESS:
             self._consecutive.clear()
             return resolution
@@ -37,14 +46,15 @@ class SkipAppErrorHandler(DefaultErrorHandler):
             # RATE_LIMITED cung dua ve RETRY de dung chung thoi gian cho
             return ErrorResolution(ResponseAction.RETRY, resolution.failure_type, resolution.error_message)
 
-        app_id, report = match.groups()
+        app_id, report = match
         # Chi doc noi dung khi da la loi: doc noi dung cua response 200 lam CSV ra 0 dong
         if isinstance(response_or_exception, requests.Response):
             error = f"HTTP {response_or_exception.status_code}: {response_or_exception.text[:200]}"
         else:
             error = f"{type(response_or_exception).__name__}"
         SKIPPED[(app_id, report)] = error
-        self._consecutive.append(app_id)
+        if app_id not in self._consecutive:  # Master goi nhieu khoang ngay cho 1 app: chi dem 1 lan
+            self._consecutive.append(app_id)
         if len(self._consecutive) >= MAX_CONSECUTIVE_SKIPS:
             return ErrorResolution(
                 ResponseAction.FAIL,

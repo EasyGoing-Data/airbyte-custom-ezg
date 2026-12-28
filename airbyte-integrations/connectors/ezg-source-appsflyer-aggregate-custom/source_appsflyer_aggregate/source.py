@@ -23,7 +23,11 @@ logger = logging.getLogger("airbyte")
 BASE = Path(__file__).parent
 URL_BASE = os.environ.get("AF_URL_BASE", "https://hq1.appsflyer.com")  # chi doi khi test voi server gia
 CURSOR = "synced_at"
-STATUS_STREAM = "app_sync_status"
+# Aggregate va Master chay o 2 connection khac gio: moi ben mot bang trang thai, khong ghi chung bang
+STATUS_STREAMS = {
+    "app_sync_status": ("partners_by_date", "geo_by_date"),
+    "master_app_sync_status": ("master_ua_retention", "master_activity"),
+}
 STATUS_SCHEMA = {
     "$schema": "http://json-schema.org/schema#", "type": "object", "additionalProperties": True,
     "properties": {
@@ -71,10 +75,11 @@ class SourceAppsflyerAggregate(Source):
         catalog = self._inner(inner_config).discover(_logger, inner_config)
         for s in catalog.streams:
             s.json_schema["properties"][CURSOR] = {"type": ["string", "null"], "format": "date-time"}
-        catalog.streams.append(AirbyteStream(
-            name=STATUS_STREAM, json_schema=copy.deepcopy(STATUS_SCHEMA), supported_sync_modes=[],
-            source_defined_primary_key=[["app_id"], ["report"], [CURSOR]],
-        ))
+        for name in STATUS_STREAMS:
+            catalog.streams.append(AirbyteStream(
+                name=name, json_schema=copy.deepcopy(STATUS_SCHEMA), supported_sync_modes=[],
+                source_defined_primary_key=[["app_id"], ["report"], [CURSOR]],
+            ))
         for s in catalog.streams:
             s.supported_sync_modes = [SyncMode.full_refresh, SyncMode.incremental]
             s.source_defined_cursor, s.default_cursor_field, s.is_resumable = True, [CURSOR], False
@@ -84,7 +89,7 @@ class SourceAppsflyerAggregate(Source):
         SKIPPED.clear()
         synced_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         inner_catalog = copy.deepcopy(catalog)
-        inner_catalog.streams = [s for s in inner_catalog.streams if s.stream.name != STATUS_STREAM]
+        inner_catalog.streams = [s for s in inner_catalog.streams if s.stream.name not in STATUS_STREAMS]
         reports = [s.stream.name for s in inner_catalog.streams]
         for s in inner_catalog.streams:
             s.sync_mode = SyncMode.full_refresh
@@ -97,7 +102,7 @@ class SourceAppsflyerAggregate(Source):
                     continue  # state rieng o duoi
                 if msg.type == Type.RECORD:
                     msg.record.data[CURSOR] = synced_at
-                    key = (msg.record.data.get("app_id"), msg.record.stream)
+                    key = (msg.record.data.get("app_id") or msg.record.data.get("App ID"), msg.record.stream)
                     counts[key] = counts.get(key, 0) + 1
                 status = msg.trace.stream_status if msg.type == Type.TRACE and msg.trace.stream_status else None
                 if status and status.status == AirbyteStreamStatus.COMPLETE:
@@ -106,24 +111,27 @@ class SourceAppsflyerAggregate(Source):
                 yield msg
         for (app_id, report), error in SKIPPED.items():
             _logger.warning(f"THIEU DU LIEU: app {app_id}, bao cao {report}, {error}")
-        status_stream = next((s for s in catalog.streams if s.stream.name == STATUS_STREAM), None)
-        if status_stream:
-            yield as_airbyte_message(status_stream.stream, AirbyteStreamStatus.STARTED)
-            yield as_airbyte_message(status_stream.stream, AirbyteStreamStatus.RUNNING)
-            rows = [(a, r) for r in reports for a in apps]
-            for app_id, status, reason in left_out:
-                yield self._status_record(app_id, "app_list", status, reason, 0, synced_at)
-            for app_id, report in rows:
-                error = SKIPPED.get((app_id, report))
-                yield self._status_record(app_id, report, "skipped" if error else "ok", error, counts.get((app_id, report), 0), synced_at)
-            yield self._state(STATUS_STREAM, synced_at, len(rows) + len(left_out))
-            yield as_airbyte_message(status_stream.stream, AirbyteStreamStatus.COMPLETE)
+        for configured in catalog.streams:
+            name = configured.stream.name
+            if name not in STATUS_STREAMS:
+                continue
+            yield as_airbyte_message(configured.stream, AirbyteStreamStatus.STARTED)
+            yield as_airbyte_message(configured.stream, AirbyteStreamStatus.RUNNING)
+            rows = [(app_id, "app_list", status, reason, 0) for app_id, status, reason in left_out]
+            for report in (r for r in reports if r in STATUS_STREAMS[name]):
+                for app_id in apps:
+                    error = SKIPPED.get((app_id, report))
+                    rows.append((app_id, report, "skipped" if error else "ok", error, counts.get((app_id, report), 0)))
+            for row in rows:
+                yield self._status_record(name, *row, synced_at)
+            yield self._state(name, synced_at, len(rows))
+            yield as_airbyte_message(configured.stream, AirbyteStreamStatus.COMPLETE)
 
     @staticmethod
-    def _status_record(app_id: str, report: str, status: str, error: Optional[str], records: int, synced_at: str) -> AirbyteMessage:
+    def _status_record(stream: str, app_id: str, report: str, status: str, error: Optional[str], records: int, synced_at: str) -> AirbyteMessage:
         data = {"app_id": app_id, "report": report, "status": status, "error": error, "records": records, CURSOR: synced_at}
         return AirbyteMessage(type=Type.RECORD, record=AirbyteRecordMessage(
-            stream=STATUS_STREAM, data=data, emitted_at=int(datetime.now().timestamp() * 1000)))
+            stream=stream, data=data, emitted_at=int(datetime.now().timestamp() * 1000)))
 
     @staticmethod
     def _state(name: str, synced_at: str, n: int) -> AirbyteMessage:
