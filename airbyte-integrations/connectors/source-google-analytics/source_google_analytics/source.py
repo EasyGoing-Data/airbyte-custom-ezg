@@ -17,6 +17,15 @@ from .streams import GA4Stream, CohortStream
 logger = logging.getLogger("airbyte")
 
 
+def _property_list(config: Mapping[str, Any]) -> PropertyList:
+    return PropertyList(
+        credentials_json = config["credentials"]["credentials_json"],
+        manual           = config["list_properties_name_and_id_as_dict"],
+        auto_discover    = bool(config.get("auto_discover_properties") or False),
+        exclude          = config.get("exclude_property_ids") or [],
+    )
+
+
 class SourceGoogleAnalytics(AbstractSource):
 
     def check_connection(self, logger, config: Mapping[str, Any]) -> Tuple[bool, Optional[Any]]:
@@ -30,6 +39,7 @@ class SourceGoogleAnalytics(AbstractSource):
             # Test kết nối với property đầu tiên
             client = GA4Client(credentials_json)
             client.check(properties[0]["property_id"])
+            _property_list(config).get()   # bật tự phát hiện thì log ra danh sách, để xem trước khi lưu
             return True, None
 
         except Exception as e:
@@ -41,12 +51,7 @@ class SourceGoogleAnalytics(AbstractSource):
         KHÔNG dựng GA4Client ở đây — lazy init trong stream (§3.1).
         """
         credentials_json     = config["credentials"]["credentials_json"]
-        properties           = PropertyList(
-            credentials_json = credentials_json,
-            manual           = config["list_properties_name_and_id_as_dict"],
-            auto_discover    = bool(config.get("auto_discover_properties") or False),
-            exclude          = config.get("exclude_property_ids") or [],
-        )
+        properties           = _property_list(config)
         number_days_backward = int(config.get("number_days_backward") or 7)
         get_last_x_days      = bool(config.get("get_last_x_days") or False)
         daily_reports        = config.get("daily_reports") or []

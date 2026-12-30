@@ -41,11 +41,12 @@ Dynamic schema — mỗi report trong config = 1 stream = 1 bảng BQ.
 
 Dimensions & Metrics tra cứu tại: https://ga-dev-tools.google/ga4/dimensions-metrics-explorer/
 
-## Tự phát hiện game mới (từ 0.2.0)
+## Tự phát hiện game mới (từ 0.3.0)
 
 - `auto_discover_properties: true`: mỗi lượt chạy kéo thêm mọi property có app Android / iOS mà Service Account đọc được. Mặc định tắt.
 - Danh sách khai tay vẫn được dùng và được ưu tiên. `exclude_property_ids` là property không kéo.
 - Cần bật **Google Analytics Admin API** ở project của Service Account và cấp quyền Viewer cho Service Account ở cấp account GA (hoặc từng property).
+- Nút **Test** (lệnh `check`) khi bật cờ sẽ ghi danh sách property dò được vào log, không kéo dữ liệu.
 - Lỗi khi dò, hoặc lỗi ở một property tự phát hiện: ghi cảnh báo trong log và bỏ qua; property khai tay lỗi thì sync vẫn báo lỗi như cũ.
 - Test: `python -m unittest discover -s unit_tests` (không gọi mạng).
 
@@ -80,8 +81,8 @@ poetry run source-google-analytics read --config secrets/config.json --catalog s
 ## Deploy
 
 ```bash
-docker build -t dataezg/source-google-analytics:0.2.0 .
-docker push dataezg/source-google-analytics:0.2.0
+docker build -t dataezg/source-google-analytics:0.3.0 .
+docker push dataezg/source-google-analytics:0.3.0
 ```
 
 ## Airbyte UI
