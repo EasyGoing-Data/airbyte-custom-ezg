@@ -65,6 +65,23 @@ connectionSpecification:
             order: 2
             type: string
 
+    auto_discover_properties:
+      title: Tự phát hiện game mới
+      description: >
+        Bật thì mỗi lượt chạy kéo thêm mọi GA4 Property có app Android / iOS mà Service Account đọc được,
+        không cần khai trong danh sách trên. Danh sách trên vẫn được dùng và được ưu tiên.
+      order: 5
+      type: ["null", "boolean"]
+      default: false
+
+    exclude_property_ids:
+      title: Property không kéo
+      description: "Property ID bỏ qua khi tự phát hiện (ví dụ game của đối tác)."
+      order: 6
+      type: ["null", "array"]
+      items:
+        type: string
+
     daily_reports:
       title: Daily Reports
       description: >
