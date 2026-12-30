@@ -11,6 +11,7 @@ from typing import Any, List, Mapping, Optional, Tuple
 from airbyte_cdk.sources import AbstractSource
 
 from .ga4_client import GA4Client
+from .properties import PropertyList
 from .streams import GA4Stream, CohortStream
 
 logger = logging.getLogger("airbyte")
@@ -40,7 +41,12 @@ class SourceGoogleAnalytics(AbstractSource):
         KHÔNG dựng GA4Client ở đây — lazy init trong stream (§3.1).
         """
         credentials_json     = config["credentials"]["credentials_json"]
-        properties           = config["list_properties_name_and_id_as_dict"]
+        properties           = PropertyList(
+            credentials_json = credentials_json,
+            manual           = config["list_properties_name_and_id_as_dict"],
+            auto_discover    = bool(config.get("auto_discover_properties") or False),
+            exclude          = config.get("exclude_property_ids") or [],
+        )
         number_days_backward = int(config.get("number_days_backward") or 7)
         get_last_x_days      = bool(config.get("get_last_x_days") or False)
         daily_reports        = config.get("daily_reports") or []

@@ -13,6 +13,7 @@ Tuân thủ playbook EasyGoing Data + Airbyte CDK chuẩn:
 """
 from __future__ import annotations
 
+import logging
 import re
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, MutableMapping, Optional, Tuple
@@ -21,6 +22,9 @@ from airbyte_cdk.models import SyncMode
 from airbyte_cdk.sources.streams import IncrementalMixin, Stream
 
 from .ga4_client import GA4Client
+from .properties import PropertyList
+
+logger = logging.getLogger("airbyte")
 
 # ---------------------------------------------------------------------------
 # Normalize tên cột về _Name_ — BQ safe §3.3
@@ -63,7 +67,7 @@ class CohortStream(Stream, IncrementalMixin):
         metrics: List[str],
         start_date: str,
         cohort_range: int,
-        properties: List[Dict[str, str]],
+        properties: PropertyList,
         number_days_backward: int,
         get_last_x_days: bool,
     ):
@@ -124,11 +128,12 @@ class CohortStream(Stream, IncrementalMixin):
         cursor_field: Optional[List[str]] = None,
         stream_state: Optional[Mapping[str, Any]] = None,
     ) -> Iterable[Optional[Mapping[str, Any]]]:
-        for prop in self._properties:
+        for prop in self._properties.get():
             yield {
                 "property_id":   prop["property_id"],
                 "property_name": prop["property_name"],
                 "package_name":  prop.get("package_name", ""),
+                "discovered":    prop.get("discovered", False),
             }
 
     def _start(self, property_id: str) -> str:
@@ -159,13 +164,19 @@ class CohortStream(Stream, IncrementalMixin):
 
         client = GA4Client(self._credentials_json)
 
-        rows = client.fetch_cohort(
-            property_id=property_id,
-            dimensions=self._dimensions,
-            metrics=self._metrics,
-            start_date=self._start(property_id),
-            cohort_range=self._cohort_range,
-        )
+        try:
+            rows = client.fetch_cohort(
+                property_id=property_id,
+                dimensions=self._dimensions,
+                metrics=self._metrics,
+                start_date=self._start(property_id),
+                cohort_range=self._cohort_range,
+            )
+        except Exception as e:
+            if not stream_slice.get("discovered"):
+                raise
+            logger.warning(f"{self.name}: bỏ qua property tự phát hiện {property_id} ({package_name}): {e}")
+            return
 
         max_cohort: Optional[str] = self._state.get(property_id)
 
@@ -206,7 +217,7 @@ class GA4Stream(Stream, IncrementalMixin):
         dimensions: List[str],
         metrics: List[str],
         start_date: str,
-        properties: List[Dict[str, str]],
+        properties: PropertyList,
         number_days_backward: int,
         get_last_x_days: bool,
     ):
@@ -284,11 +295,12 @@ class GA4Stream(Stream, IncrementalMixin):
         Sau khi đọc xong 1 slice, CDK tự emit AirbyteStateMessage → state được lưu.
         Nếu sync fail ở property thứ N, lần sau tiếp tục từ property N, không đọc lại 1..N-1.
         """
-        for prop in self._properties:
+        for prop in self._properties.get():
             yield {
                 "property_id":   prop["property_id"],
                 "property_name": prop["property_name"],
                 "package_name":  prop.get("package_name", ""),
+                "discovered":    prop.get("discovered", False),
             }
 
     # --- Date range logic ---
@@ -334,13 +346,20 @@ class GA4Stream(Stream, IncrementalMixin):
         # Lazy client (§3.1)
         client = GA4Client(self._credentials_json)
 
-        rows = client.fetch(
-            property_id=property_id,
-            dimensions=self._dimensions,
-            metrics=self._metrics,
-            start_date=start,
-            end_date=end,
-        )
+        try:
+            rows = client.fetch(
+                property_id=property_id,
+                dimensions=self._dimensions,
+                metrics=self._metrics,
+                start_date=start,
+                end_date=end,
+            )
+        except Exception as e:
+            # Property khai tay lỗi thì báo lỗi như cũ; property tự phát hiện lỗi thì bỏ qua, không kéo hỏng game khác
+            if not stream_slice.get("discovered"):
+                raise
+            logger.warning(f"{self.name}: bỏ qua property tự phát hiện {property_id} ({package_name}): {e}")
+            return
 
         max_date: Optional[str] = self._state.get(property_id)
 

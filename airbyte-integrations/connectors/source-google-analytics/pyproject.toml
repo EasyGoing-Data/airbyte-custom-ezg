@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "source-google-analytics"
-version = "0.1.0"
+version = "0.2.0"
 packages = [{ include = "source_google_analytics" }]
 include = ["source_google_analytics/schemas/*.json"]  # ép pip đóng gói json — §6
 
