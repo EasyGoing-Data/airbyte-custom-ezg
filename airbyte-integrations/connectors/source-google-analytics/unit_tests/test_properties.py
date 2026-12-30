@@ -65,6 +65,14 @@ class Reading(unittest.TestCase):
               "daily_reports": [{"report_name": "r", "metrics": ["newUsers"], "start_date": "2026-01-01"}],
               "daily_cohort_reports": [{"report_name": "c", "metrics": ["cohortActiveUsers"], "start_date": "2026-01-01", "cohort_range": 7}]}
 
+    def test_check_lists_discovered_and_survives_a_failed_discovery(self):
+        with mock.patch("source_google_analytics.source.GA4Client.check"), \
+             mock.patch.object(P.service_account.Credentials, "from_service_account_info", lambda *a, **k: None):
+            for down, line in (((), "222222222 (com.b)"), (("accountSummaries",), "Không dò được")):
+                with mock.patch.object(P, "AuthorizedSession", type("S", (Session,), {"down": down})), self.assertLogs("airbyte") as log:
+                    self.assertEqual(SourceGoogleAnalytics().check_connection(None, {**self.CONFIG, "auto_discover_properties": True}), (True, None))
+                self.assertIn(line, "\n".join(log.output))
+
     def test_only_a_discovered_property_may_fail(self):
         for stream in SourceGoogleAnalytics().streams(self.CONFIG):
             piece = next(iter(stream.stream_slices(None)))
